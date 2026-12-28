@@ -13,3 +13,11 @@ runs the lint, tests and audit of CI. `make fmt` formats. A change is ready when
 - Rust through [rustup](https://rustup.rs); the toolchain is pinned in `rust-toolchain.toml`
 - make
 - `make setup` installs the remaining tools
+
+## Files that are not covered
+
+`src/system.rs` is left out of the coverage floor. It asks the operating system for the devices and for notices of changes, which needs a real machine. What it returns is decided on in the other files, and those run on scripted sources. On Linux `tests/live/measure.sh` plugs and unplugs a device that exists only in the kernel (the `dummy_hcd` module) and runs against the real binary. `.github/workflows/live-linux.yml` does that on a worker of GitHub.
+
+## Tests that need a real device
+
+Nothing here locks, switches off or starts another program, and `tests/cli/source.rs` fails when code appears that does. The live script needs root, loads kernel modules and plugs a device in the kernel of the machine it runs on. Run it on a worker or in a virtual machine, never on the computer you work on.

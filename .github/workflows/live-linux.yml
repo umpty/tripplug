@@ -1,0 +1,38 @@
+name: live-linux
+
+on:
+  pull_request:
+    paths:
+      - src/**
+      - tests/live/**
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/live-linux.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: live-linux-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  plug:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - run: cargo build --release --locked
+      - name: Look for the kernel module of a device that exists only in the kernel
+        run: |
+          uname -r
+          find "/lib/modules/$(uname -r)" -name 'dummy_hcd*' -o -name 'libcomposite*' -o -name 'vhci-hcd*' -o -name 'usbip*' | head
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends usbip || sudo apt-get install -y --no-install-recommends linux-tools-common "linux-tools-$(uname -r)"
+          command -v usbip usbipd || ls /usr/lib/linux-tools/*/ || true
+      - name: Plug and unplug it 50 times
+        run: sudo env "PATH=$PATH" tests/live/measure.sh target/release/tripplug 50

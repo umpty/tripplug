@@ -3,60 +3,86 @@
 | Field | Value |
 |---|---|
 | Size | tool |
-| Blueprint | |
+| Blueprint | [security-tool.md](https://github.com/umpty/handbook/blob/main/blueprints/security-tool.md) and [cli.md](https://github.com/umpty/handbook/blob/main/blueprints/cli.md) |
 | Stack | rust |
 | Owner | ssl |
 
 ## Problem
 
-What is hard, slow or impossible today, and for whom.
+A laptop that is taken, or a port that somebody plugs a device into while you are away, is the shortest way into a computer that is on and unlocked. Locking or switching off the moment that happens closes it. The tools that do this each leave something out: one is a kernel module for a single system, one polls and is old, one blocks but does not lock. This tool is for the owner of one computer who wants it to protect itself.
 
 ## Users
 
-Who uses this, in what situation, and what they already know.
+People who run their own computer on Linux, macOS or Windows and know a terminal: journalists, researchers, people who work in public places, anyone with a laptop that holds more than they want to lose. They know what a disk encryption key is.
 
 ## Prior art
 
-The best existing tools for this problem. The free ones are used before writing this. A paid one may be judged from its manual and its reviews, and says so.
+Run on 2026-12-29 in a Debian container with a scripted `lsusb` in place of real ports, never on this machine's ports.
 
 | Tool | Used or read | Gets right | Gets wrong | We take |
 |---|---|---|---|---|
-| | | | | |
+| usbkill (Python, master of 2016 and its README) | Used: started with `--no-shut-down` and a scripted `lsusb`. Its settings file must be in `/etc` or next to it, or it stops | The idea: the list of devices of now is the known set, a change is the trigger. Names the actions that are not a shutdown in its settings | Runs `lsusb` and compares again every 0.25 s, so it costs a process each time. Knows a device only by vendor and product, so a second mouse of the same make is the first. Linux, macOS and BSD only | The known set as the starting point |
+| USBGuard 1.1.3 | Used: installed, its version and daemon read. Not used with devices: a container has none | Rules per device, blocks a device before anything uses it, a policy that is generated from the devices of now | Linux only. Blocks, does not lock or switch off. A rule language to learn | Telling devices apart by vendor, product and serial number |
+| silk-guardian (kernel module) | Read: its README and source. Not built, because it needs the headers of one kernel | Reacts in the kernel at once | Linux only and built again for each kernel. Any change of a device triggers it, with no list of known ones | The goal of reacting at once |
 
 ## What makes this one worth using
 
-The one or two things this project does clearly better than everything in the table. If there is nothing, the project is not ready to start.
+1. One program for Linux, macOS and Windows, without a kernel module, a daemon of another project or a build per kernel.
+2. It knows the owner's own devices by vendor, product and serial number, so the mouse and the dock do not trigger it, and it says what it can not tell apart.
+3. `test` shows what would happen for each real change, and the program in this first slice contains no code that locks or switches off, which a test checks.
+
+This slice reads the devices and their changes. Locking, switching off, the service and `status` are the next slices.
 
 ## Stack
 
-Why this stack, following [stack.md](https://github.com/umpty/handbook/blob/main/stack.md), and what was ruled out.
+Rust: one binary for three systems, no runtime, and the notices of the system are read by the same code on each. `nusb` gives the list of devices and the notices: udev on Linux, IOKit on macOS and the device manager on Windows, with no `unsafe` in this crate. The code that needs a real machine is one file, `src/system.rs`, and the rest runs on scripted sources. Python and Go were ruled out because a security tool that has to be on every system is best one static file.
 
 ## Scope
 
-What the first release does.
+- `tripplug list` shows the devices that are plugged in.
+- `tripplug learn` takes them as the known ones.
+- `tripplug watch` shows each change, with the time it was seen.
+- `tripplug test` shows what a policy (`--unknown lock`, `--cord DEVICE off`) would do for each change, and does nothing.
+- A new look at the list every few seconds, so that a change whose notice was lost is still shown, and says so.
 
 ## Non goals
 
-What it will not do.
+- Destroying files. On an SSD a deletion is not reliable, and one false alarm would cost the owner's own data. Disk encryption with the machine off protects better. The README says it.
+- Bluetooth, Thunderbolt, SD cards, network and power as triggers. Later.
+- Blocking a device before it is used.
+- Telling a device from a copy that carries the same vendor, product and serial number.
 
 ## Updates
 
-How a user installs this and how they update it, from the table in [updates.md](https://github.com/umpty/handbook/blob/main/updates.md). What is stored, and how it migrates.
+The umpty installer and Homebrew, as for the other tools. The list of known devices is the only thing kept, in the standard place for settings, as a file with a version. A later version reads the older one.
 
 ## Budgets
 
 | Budget | Target | Measured by |
 |---|---|---|
-| | | |
+| Start, 99th percentile of 200 runs of `--version` | under 50 ms | `benches/budgets.rs` |
+| Plug to the line `watch` writes, Linux, 50 devices of the kernel | slowest under 2 s | `tests/live/measure.sh` on a worker of GitHub |
 
 ## Entry points
 
-What takes input from outside and what each is defended against. An application or product keeps this in `docs/architecture.md`.
+| Input | Defended against |
+|---|---|
+| Arguments | Parsed into types before anything else. A device is vendor and product in hexadecimal and at most 255 characters of serial number without control characters. Times are whole seconds within limits |
+| What a device calls itself | Vendor, product, serial number and names come from the device and can hold anything. Text for people writes control, direction and invisible characters out as `\u{..}`. JSON carries them exactly. All are cut at 255 characters |
+| The notices of the system | Only changes of USB devices are read. A change that is missed is found by the new look every `--rescan` seconds, and shown with that said |
+| The list of known devices | Read at most 1 MiB and 4096 devices, by version. A file that is not that is an error that names it, and nothing runs on it. Written next to the old one and renamed, readable by the owner only |
+| Environment | Only the places of settings: `XDG_CONFIG_HOME`, `HOME` and `APPDATA`, and only as absolute paths |
+
+Out of scope: a device that copies the identity of a known one, a hostile process of the same user that edits the list, and a computer that is already taken over.
 
 ## Deviations
 
-From the blueprint, each with its reason.
+- The blueprint asks for a scope guard and findings. This tool does not scan anything. The list of known devices is its scope, and a change is its finding.
+- Windows and macOS were never tried with a real device, see the README.
 
 ## Done
 
-How we know the first release is good enough: concrete, checkable statements.
+- Every change of a device that the kernel makes on Linux is shown once, from the notice, in time (budget above).
+- `test` never does anything and the program contains no way to.
+- Hostile device names and a damaged list of known devices change nothing and say what is wrong.
+- `list`, `learn`, `watch` and `test` run on all three systems in CI.
