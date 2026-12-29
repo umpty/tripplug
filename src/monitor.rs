@@ -242,7 +242,10 @@ impl<S: Source, C: Clock> Monitor<S, C> {
             if now >= ends {
                 return Ok(None);
             }
-            if let Some(notice) = self.source.wait(ends.min(self.due).saturating_sub(now))? {
+            let asked = ends.min(self.due).saturating_sub(now);
+            let notice = self.source.wait(asked)?;
+            self.notice_a_late_return(now, asked);
+            if let Some(notice) = notice {
                 self.on_notice(&notice);
             }
             if !self.deaf_told && !self.source.notices_alive() {
@@ -304,6 +307,22 @@ impl<S: Source, C: Clock> Monitor<S, C> {
         });
     }
 
+    /// The running clock may go on in sleep (it does on Windows), so a sleep is also seen when a
+    /// wait came back much later than it was asked to. This is the one place for that, for
+    /// every system.
+    fn notice_a_late_return(&mut self, before: Duration, asked: Duration) {
+        let after = self.clock.elapsed();
+        if after.saturating_sub(before) > asked + JUMP {
+            self.mark_a_jump(after);
+        }
+    }
+
+    fn mark_a_jump(&mut self, now: Duration) {
+        self.due = now;
+        self.woke = Some(now);
+        self.via_notice = true;
+    }
+
     fn notice_a_sleep(&mut self, now: Duration) {
         let wall = self.clock.wall();
         let jumped = match wall.duration_since(self.last_wall) {
@@ -311,9 +330,7 @@ impl<S: Source, C: Clock> Monitor<S, C> {
             Err(back) => back.duration() > JUMP,
         };
         if jumped {
-            self.due = now;
-            self.woke = Some(now);
-            self.via_notice = true;
+            self.mark_a_jump(now);
         }
         self.last_wall = wall;
         self.last_elapsed = now;
@@ -540,6 +557,9 @@ pub(crate) mod fake {
         pub(crate) sleeps: VecDeque<(Duration, Duration)>,
         /// When the clock of the wall is set back, and by how much.
         pub(crate) set_backs: VecDeque<(Duration, Duration)>,
+        /// When the computer sleeps on a system where the running clock goes on in sleep: both
+        /// clocks go ahead.
+        pub(crate) slumbers: VecDeque<(Duration, Duration)>,
         /// What the looks give from a time on. Used before the sequence of looks.
         pub(crate) timeline: Vec<(Duration, Result<Vec<Reading>, String>)>,
     }
@@ -554,6 +574,7 @@ pub(crate) mod fake {
                 alive: true,
                 sleeps: VecDeque::new(),
                 set_backs: VecDeque::new(),
+                slumbers: VecDeque::new(),
                 timeline: Vec::new(),
             }
         }
@@ -596,6 +617,13 @@ pub(crate) mod fake {
                 self.clock.awake.set(now.max(at));
                 self.clock.asleep.set(self.clock.asleep.get() + length);
                 self.sleeps.pop_front();
+                return Ok(None);
+            }
+            if let Some((at, length)) = self.slumbers.front().copied()
+                && at <= now + timeout
+            {
+                self.clock.awake.set(now.max(at) + length);
+                self.slumbers.pop_front();
                 return Ok(None);
             }
             if let Some((at, by)) = self.set_backs.front().copied()
@@ -745,6 +773,21 @@ mod tests {
             .map(|event| (event.1, event.2.clone()))
             .collect();
         assert_eq!(kinds, [(Kind::Plugged, "b".to_string())]);
+    }
+
+    #[test]
+    fn a_sleep_is_seen_when_the_running_clock_goes_on_in_sleep_too() {
+        let clock = FakeClock::new();
+        let mut source = Script::new(&clock, vec![read("a", "1:2#k")]);
+        source
+            .slumbers
+            .push_back((Duration::from_secs(5), Duration::from_secs(3600)));
+        let (mut monitor, _) = Monitor::start(source, clock.clone(), TEN).unwrap();
+        assert_eq!(monitor.last_wake(), None);
+        while clock.elapsed() < Duration::from_secs(4000) && monitor.last_wake().is_none() {
+            let _ = monitor.next(Duration::from_secs(1)).unwrap();
+        }
+        assert!(monitor.last_wake().is_some(), "both clocks went ahead");
     }
 
     #[test]

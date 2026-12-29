@@ -814,6 +814,7 @@ fn check_start(args: &ActArgs) -> Result<(Rules, Known, PathBuf, Settings, PathB
     let known = Known::load_to_act(&known_path)?;
     let settings_path = file(args.settings.as_ref(), true, "settings.json")?;
     let settings = Settings::load_to_act(&settings_path)?;
+    check_off_offered(rules.wants_off(), cfg!(windows))?;
     if rules.wants_off() && !settings.off_allowed() {
         return Err(Error::Refused(
             "switching off is not allowed in the settings. Use lock, or run tripplug allow-off and confirm it once".into(),
@@ -949,8 +950,11 @@ fn is_root() -> bool {
 }
 
 fn run_act(args: &ActArgs, acting: bool) -> Result<ExitCode, Failure> {
+    let password = check_password(probe::password_asked(), args.accept_no_password);
     if acting {
-        check_password(probe::password_asked(), args.accept_no_password)?;
+        password?;
+    } else if let Err(error) = password {
+        say(&format!("on would refuse to start: {error}"));
     }
     let Armed {
         rules,
@@ -1020,6 +1024,16 @@ fn run_act(args: &ActArgs, acting: bool) -> Result<ExitCode, Failure> {
 fn state_directory() -> Result<PathBuf, Error> {
     paths::directory(false, env)
         .ok_or_else(|| Error::Usage("there is no place for the state: set HOME".into()))
+}
+
+/// Switching off is not offered on Windows: locking is.
+fn check_off_offered(wants_off: bool, windows: bool) -> Result<(), Error> {
+    if wants_off && windows {
+        return Err(Error::Refused(
+            "switching off is not offered on Windows in this version. Use lock".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Refuses to start when no password is asked at once after locking, unless it is accepted.
@@ -1129,7 +1143,7 @@ fn run_status(args: &StatusArgs) -> Result<ExitCode, Failure> {
         if snapshot.lock_unconfirmed {
             writeln!(
                 out,
-                "the system does not confirm that it is locked: it tries once a minute"
+                "the system does not confirm that it is locked: it tried three times and does not send it again"
             )?;
         }
         if let Some(seconds) = snapshot.off_held_back_seconds {
@@ -1151,8 +1165,26 @@ fn run_status(args: &StatusArgs) -> Result<ExitCode, Failure> {
     Ok(ExitCode::from(code))
 }
 
+/// What is wrong with an installed service whose program is gone, for a person.
+fn gone_program_note() -> Option<String> {
+    let manager = Manager::here();
+    let file = service::file_for(manager, &service_base(manager).ok()?)?;
+    let text = std::fs::read_to_string(file).ok()?;
+    let program = service::program_in_file(manager, &text)?;
+    (!program.exists()).then(|| {
+        format!(
+            "the service points to {}, which is gone: run tripplug service install again",
+            escape(&program.display().to_string())
+        )
+    })
+}
+
 fn not_guarding(args: &StatusArgs, why: &str) -> Result<ExitCode, Failure> {
-    let text = format!("not guarding: nothing answers ({why})");
+    let mut text = format!("not guarding: nothing answers ({why})");
+    if let Some(note) = gone_program_note() {
+        text.push('\n');
+        text.push_str(&note);
+    }
     if args.json {
         let value = serde_json::json!({"guarding": false, "phase": "not guarding", "status": text});
         writeln!(io::stdout(), "{}", json_line(&value))?;
@@ -1195,6 +1227,7 @@ fn confirms(answer: &str) -> bool {
 }
 
 fn run_allow_off(args: &AllowArgs) -> Result<ExitCode, Failure> {
+    check_off_offered(!args.revoke, cfg!(windows))?;
     let path = file(args.settings.as_ref(), true, "settings.json")?;
     let mut settings = Settings::load(&path)?;
     if args.revoke {
@@ -1281,6 +1314,12 @@ fn run_service_install(args: &InstallArgs) -> Result<ExitCode, Failure> {
     }
     let exe = std::env::current_exe()
         .map_err(|error| Error::Refused(format!("cannot tell where this program is: {error}")))?;
+    let exe = match std::env::args_os().next() {
+        Some(called) => {
+            service::program_to_write(&called, &std::env::var_os("PATH").unwrap_or_default(), &exe)
+        }
+        None => exe,
+    };
     let mut arguments = vec![
         "on".to_string(),
         "--service".into(),
@@ -1313,7 +1352,7 @@ fn run_service_install(args: &InstallArgs) -> Result<ExitCode, Failure> {
         if let Some(file) = &plan.file {
             writeln!(out, "would write {}:\n{}", file.display(), plan.content)?;
         }
-        for command in &plan.commands {
+        for command in plan.before.iter().chain(&plan.commands) {
             writeln!(out, "would run {}", command.join(" "))?;
         }
         return Ok(ExitCode::SUCCESS);
@@ -1353,16 +1392,37 @@ fn off_held_back_text() -> String {
     )
 }
 
+/// What the program leaves in its directories: the list, the settings and the log, and the old
+/// copies that it made of the list and the log.
+fn state_files(
+    known: &std::path::Path,
+    settings: &std::path::Path,
+    log: &std::path::Path,
+) -> Vec<PathBuf> {
+    let next_to = |path: &std::path::Path, extra: &str| {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(extra);
+        PathBuf::from(name)
+    };
+    vec![
+        known.to_path_buf(),
+        next_to(known, ".old"),
+        settings.to_path_buf(),
+        log.to_path_buf(),
+        next_to(log, ".1"),
+    ]
+}
+
 fn run_service_remove(args: &RemoveArgs) -> Result<ExitCode, Failure> {
     let manager = Manager::here();
     let plan = service::remove_plan(manager, &service_base(manager)?, user_id());
     let state = state_directory()?;
     let control = state.join("control.json");
-    let files = [
-        known_path(None)?,
-        file(None, true, "settings.json")?,
-        state.join("tripplug.log"),
-    ];
+    let files = state_files(
+        &known_path(None)?,
+        &file(None, true, "settings.json")?,
+        &state.join("tripplug.log"),
+    );
     let mut out = io::stdout().lock();
     if args.dry_run {
         for command in &plan.commands {
@@ -1596,6 +1656,37 @@ mod tests {
         assert!(asker.join().unwrap().is_ok());
         assert!(live.refresh().is_some());
         live.end();
+    }
+
+    #[test]
+    fn the_old_copies_are_named_with_what_stays() {
+        let files = state_files(
+            std::path::Path::new("/c/known.json"),
+            std::path::Path::new("/c/settings.json"),
+            std::path::Path::new("/s/tripplug.log"),
+        );
+        let names: Vec<String> = files
+            .iter()
+            .map(|file| file.display().to_string())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "/c/known.json",
+                "/c/known.json.old",
+                "/c/settings.json",
+                "/s/tripplug.log",
+                "/s/tripplug.log.1"
+            ]
+        );
+    }
+
+    #[test]
+    fn switching_off_is_not_offered_on_windows_and_locking_is() {
+        let refused = check_off_offered(true, true).unwrap_err().to_string();
+        assert!(refused.contains("not offered on Windows"), "{refused}");
+        assert!(check_off_offered(false, true).is_ok());
+        assert!(check_off_offered(true, false).is_ok());
     }
 
     #[test]

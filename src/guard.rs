@@ -16,10 +16,9 @@ use crate::policy::Reason;
 
 /// How long after a lock that did not work the next try comes, for the first tries.
 pub const RETRY_LOCK: Duration = Duration::from_secs(3);
-/// How many tries are made at that rate.
+/// How many times a lock is sent, 3 s apart, when the system does not confirm it. After
+/// those it is not sent again.
 pub const FAST_TRIES: u32 = 3;
-/// After those, how long between tries.
-pub const RETRY_SLOW: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -52,6 +51,8 @@ struct Entry {
     reason: Reason,
     /// When switching off is due, if it waits.
     off_due: Option<Duration>,
+    /// What called for it is over (the stranger is gone). It stays until it can be forgotten.
+    over: bool,
 }
 
 /// What the guard asks the program to do.
@@ -120,7 +121,10 @@ impl Guard {
     pub fn arm(&mut self, cord: &Identity) {
         if self.cords.contains(cord) {
             self.armed.insert(cord.clone());
-            self.resolve(&Key::Cord(cord.clone()));
+            if self.reasons.remove(&Key::Cord(cord.clone())).is_some() && self.reasons.is_empty() {
+                self.next_lock = None;
+                self.tries = 0;
+            }
         }
     }
 
@@ -192,8 +196,10 @@ impl Guard {
         let entry = self.reasons.entry(key).or_insert(Entry {
             reason,
             off_due: None,
+            over: false,
         });
         entry.reason = reason;
+        entry.over = false;
         entry.off_due = match (entry.off_due, due) {
             (Some(old), Some(new)) => Some(old.min(new)),
             (old, new) => old.or(new),
@@ -209,6 +215,7 @@ impl Guard {
     pub fn resolve(&mut self, key: &Key) {
         if let Some(entry) = self.reasons.get_mut(key) {
             entry.off_due = None;
+            entry.over = true;
         }
         self.clean();
     }
@@ -221,12 +228,7 @@ impl Guard {
             self.next_lock = None;
         } else {
             self.tries += 1;
-            let wait = if self.tries < FAST_TRIES {
-                RETRY_LOCK
-            } else {
-                RETRY_SLOW
-            };
-            self.next_lock = Some(now + wait);
+            self.next_lock = (self.tries < FAST_TRIES).then(|| now + RETRY_LOCK);
         }
         self.clean();
     }
@@ -244,7 +246,7 @@ impl Guard {
             }
             self.next_lock = None;
             self.clean();
-        } else if !self.locked && !self.reasons.is_empty() {
+        } else if !self.locked && !self.reasons.is_empty() && self.tries < FAST_TRIES {
             self.next_lock = Some(now);
         }
     }
@@ -278,6 +280,9 @@ impl Guard {
     fn clean(&mut self) {
         if self.locked {
             self.reasons.retain(|_, entry| entry.off_due.is_some());
+        } else if self.tries >= FAST_TRIES {
+            self.reasons
+                .retain(|_, entry| entry.off_due.is_some() || !entry.over);
         }
     }
 }
@@ -564,7 +569,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lock_that_does_not_work_is_tried_three_times_at_three_seconds_and_then_once_a_minute() {
+    fn a_lock_that_does_not_work_is_sent_three_times_at_three_seconds_and_then_never_again() {
         let mut guard = guard();
         guard.trigger(stranger("a"), Reason::UnknownDevice, None, T0);
         guard.lock_result(false, T0);
@@ -581,17 +586,39 @@ mod tests {
         assert_eq!(guard.due(third), [Effect::Lock]);
         guard.lock_result(false, third);
         assert!(guard.lock_unconfirmed());
-        assert_eq!(guard.due(third + Duration::from_secs(59)), []);
-        let mut now = third;
-        for _ in 0..5 {
-            now += RETRY_SLOW;
-            assert_eq!(guard.due(now), [Effect::Lock]);
-            guard.lock_result(false, now);
+        for later in [1, 59, 61, 3600, 86_400] {
+            assert_eq!(
+                guard.due(third + Duration::from_secs(later)),
+                [],
+                "nothing is sent after the third try"
+            );
         }
-        assert_eq!(guard.phase(), Triggered, "it never gives up");
-        guard.lock_result(true, now);
+        assert_eq!(guard.phase(), Triggered, "the stranger is still a reason");
+        guard.resolve(&stranger("a"));
+        assert_eq!(guard.phase(), Guarding, "what is over is forgotten");
         assert!(!guard.lock_unconfirmed());
+    }
+
+    #[test]
+    fn when_the_cord_is_back_nothing_is_sent_any_more_in_any_case() {
+        let mut guard = guard();
+        guard.trigger(Key::Cord(cord()), Reason::CordGone, None, T0);
+        guard.lock_result(false, T0);
+        guard.arm(&cord());
+        assert_eq!(guard.due(T0 + Duration::from_secs(3)), []);
+        assert_eq!(guard.due(T0 + Duration::from_secs(60)), []);
         assert_eq!(guard.phase(), Guarding);
+        let mut with_other = Guard::new(vec![cord()], true);
+        with_other.arm(&cord());
+        with_other.trigger(Key::Cord(cord()), Reason::CordGone, None, T0);
+        with_other.trigger(stranger("a"), Reason::UnknownDevice, None, T0);
+        with_other.lock_result(false, T0);
+        with_other.arm(&cord());
+        assert_eq!(
+            with_other.due(T0 + Duration::from_secs(3)),
+            [Effect::Lock],
+            "the stranger is still there"
+        );
     }
 
     #[test]
@@ -622,6 +649,18 @@ mod tests {
         locked.pause(true, T0);
         locked.pause(false, over);
         assert_eq!(locked.due(over), [], "a lock that worked is not done again");
+        let mut gave_up = Guard::new(vec![cord()], true);
+        gave_up.trigger(stranger("a"), Reason::UnknownDevice, None, T0);
+        for second in [0, 3, 6] {
+            gave_up.lock_result(false, T0 + Duration::from_secs(second));
+        }
+        gave_up.pause(true, T0 + Duration::from_secs(7));
+        gave_up.pause(false, over);
+        assert_eq!(
+            gave_up.due(over),
+            [],
+            "after three tries it does not send again"
+        );
     }
 
     #[test]
@@ -659,6 +698,28 @@ mod tests {
         assert_eq!(guard.phase(), NotGuarding);
         guard.pause(true, T0);
         assert_eq!(guard.phase(), NotGuarding);
+    }
+
+    #[test]
+    fn a_trigger_that_is_open_is_not_shown_as_triggered_during_a_pause() {
+        let mut guard = Guard::new(vec![], true);
+        guard.trigger(stranger("a"), Reason::UnknownDevice, None, T0);
+        guard.lock_result(false, T0);
+        assert_eq!(guard.phase(), Triggered);
+        guard.pause(true, T0);
+        assert_eq!(guard.phase(), Paused);
+    }
+
+    #[test]
+    fn waking_up_ends_every_wait_for_switching_off_not_only_the_first() {
+        let mut guard = guard();
+        guard.trigger(Key::Cord(cord()), Reason::CordGone, Some(WAIT), T0);
+        guard.trigger(stranger("a"), Reason::UnknownDevice, Some(WAIT), T0);
+        guard.trigger(stranger("b"), Reason::UnknownDevice, Some(WAIT), T0);
+        assert!(guard.cancel_offs());
+        assert_eq!(guard.off_due(), None);
+        assert_eq!(guard.due(T0 + WAIT * 10), []);
+        assert!(!guard.cancel_offs(), "nothing waited any more");
     }
 
     #[test]

@@ -64,7 +64,7 @@ The guard is in one of four phases. `src/guard.rs` holds the table, and its test
 | guarding | Watching, nothing called for an action | triggered | A rule fires: it locks at once, and a switch off waits for its time |
 | guarding | | paused | `pause` |
 | triggered | A reason is open: the lock is not confirmed yet, or a switch off waits | triggered | Another reason: it locks again at once. A reason that is over takes away only itself |
-| triggered | | triggered | A lock that failed is tried three times, 3 s apart, then once a minute, for ever; after the third the log and `status` say that the system does not confirm it |
+| triggered | | triggered | A lock that failed is sent three times, 3 s apart, and then not again; after the third the log and `status` say that the system does not confirm it. A cord that is back stops it at once |
 | triggered | | guarding | The lock is confirmed and no switch off waits (or the cord is back, or a stranger is gone, or the switch off was decided against) |
 | triggered | | not guarding | The lock is confirmed and a cord is still away, or no device can be read |
 | triggered | | paused | `pause`: what waits is cancelled, the trigger is not forgotten |
@@ -110,7 +110,6 @@ Out of scope: a device that copies the identity of a known one, a hostile proces
 ## Deviations
 
 - The blueprint asks for a scope guard and findings. This tool does not scan anything. The list of known devices is its scope, and a change is its finding.
-- Windows and macOS were never tried with a real device, see the README.
 
 ## Done
 

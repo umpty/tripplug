@@ -48,6 +48,7 @@ fn nothing_starts_when_others_can_write_to_the_list() {
     refused_alike(&home, &["--unknown", "lock"], "others can write");
 }
 
+#[cfg(not(windows))]
 #[test]
 fn switching_off_needs_the_settings() {
     let home = Home::new();
@@ -137,6 +138,7 @@ fn test_does_not_write_a_log_or_a_sign_of_life() {
     assert!(!home.state("tripplug.log").exists());
 }
 
+#[cfg(not(windows))]
 #[test]
 fn the_settings_allow_off_and_say_what_waits() {
     let home = Home::new();
@@ -234,6 +236,7 @@ fn nothing_is_paused_when_nothing_answers() {
     );
 }
 
+#[cfg(not(windows))]
 #[test]
 fn taking_back_the_permission_reaches_the_on_that_runs() {
     let home = Home::new();
@@ -320,6 +323,12 @@ fn the_service_is_planned_and_refused_like_on() {
     assert!(run.stdout.contains("--service"), "{}", run.stdout);
     assert!(run.stdout.contains("HOME-1"), "{}", run.stdout);
     assert!(run.stdout.contains("would run"), "{}", run.stdout);
+    assert_eq!(
+        run.stdout.contains("bootout"),
+        cfg!(target_os = "macos"),
+        "the old agent is stopped first: {}",
+        run.stdout
+    );
     let remove = home.run(&["service", "remove", "--dry-run"]);
     assert_eq!(remove.code, Some(0), "{}", remove.stderr);
     assert!(remove.stdout.contains("would run"), "{}", remove.stdout);
@@ -409,4 +418,53 @@ fn nothing_acts_when_the_lock_opens_at_once_unless_it_is_accepted() {
     assert!(plan.stdout.contains("--accept-no-password"));
     let test = home.run_when_the_lock_opens_at_once(&["test", "--unknown", "lock", "--for", "1"]);
     assert_eq!(test.code, Some(0), "test never refuses for this");
+    assert!(test.stderr.contains("on would refuse to start"));
+    let quiet = home.run(&["test", "--unknown", "lock", "--for", "1"]);
+    assert!(!quiet.stderr.contains("on would refuse"));
+}
+
+#[cfg(windows)]
+#[test]
+fn switching_off_is_not_offered_on_windows() {
+    let home = Home::new();
+    home.write_known(&[ENTRY]);
+    let allow = home.run(&["allow-off", "--yes"]);
+    assert_eq!(allow.code, Some(1));
+    assert!(allow.stderr.contains("not offered on Windows"));
+    let on = home.run(&["on", "--cord", "1234:5678#HOME-1", "off", "--for", "1"]);
+    assert_eq!(on.code, Some(1));
+    assert!(on.stderr.contains("not offered on Windows"));
+}
+
+#[cfg(unix)]
+#[test]
+fn status_says_when_the_program_of_the_service_is_gone() {
+    let home = Home::new();
+    let (file, text) = if cfg!(target_os = "macos") {
+        (
+            home.path("Library/LaunchAgents/org.umpty.tripplug.plist"),
+            "<plist><dict><key>ProgramArguments</key><array>\n<string>/gone/v0.1/tripplug</string>\n</array></dict></plist>\n",
+        )
+    } else {
+        (
+            home.path("cfg/systemd/user/tripplug.service"),
+            "[Service]\nExecStart=\"/gone/v0.1/tripplug\" \"on\"\n",
+        )
+    };
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, text).unwrap();
+    let status = home.run(&["status"]);
+    assert_eq!(status.code, Some(1));
+    assert!(status.stdout.starts_with("not guarding"));
+    assert!(
+        status.stdout.contains("/gone/v0.1/tripplug"),
+        "{}",
+        status.stdout
+    );
+    assert!(status.stdout.contains("is gone"), "{}", status.stdout);
+    assert!(
+        status.stdout.contains("tripplug service install"),
+        "{}",
+        status.stdout
+    );
 }

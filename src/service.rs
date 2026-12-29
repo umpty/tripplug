@@ -211,6 +211,70 @@ pub fn remove_plan(manager: Manager, base: &Path, uid: u32) -> Plan {
     }
 }
 
+/// The program that the file of the service starts, found in its text.
+pub fn program_in_file(manager: Manager, text: &str) -> Option<PathBuf> {
+    match manager {
+        Manager::Systemd => {
+            let line = text
+                .lines()
+                .find_map(|line| line.strip_prefix("ExecStart="))?;
+            let mut characters = line.strip_prefix('"')?.chars();
+            let mut word = String::new();
+            loop {
+                match characters.next()? {
+                    '"' => break,
+                    '\\' => word.push(match characters.next()? {
+                        'n' => '\n',
+                        other => other,
+                    }),
+                    c @ ('%' | '$') => {
+                        let _ = characters.next();
+                        word.push(c);
+                    }
+                    other => word.push(other),
+                }
+            }
+            Some(PathBuf::from(word))
+        }
+        Manager::Launchd => {
+            let after = text.split("<key>ProgramArguments</key>").nth(1)?;
+            let word = after.split("<string>").nth(1)?.split("</string>").next()?;
+            Some(PathBuf::from(
+                word.replace("&lt;", "<")
+                    .replace("&gt;", ">")
+                    .replace("&quot;", "\"")
+                    .replace("&apos;", "'")
+                    .replace("&amp;", "&"),
+            ))
+        }
+        Manager::Tasks => None,
+    }
+}
+
+/// The program that is written into the service: the path by which the user calls it when
+/// that leads to the same file, so that it lasts through an update that gives each version
+/// its own folder. Otherwise the real place.
+pub fn program_to_write(called: &std::ffi::OsStr, path: &std::ffi::OsStr, exe: &Path) -> PathBuf {
+    let same = |candidate: &Path| {
+        candidate.is_absolute()
+            && candidate
+                .canonicalize()
+                .is_ok_and(|real| real == exe.canonicalize().unwrap_or_else(|_| exe.to_path_buf()))
+    };
+    let called_path = Path::new(called);
+    if called_path.components().count() > 1 {
+        return if same(called_path) {
+            called_path.to_path_buf()
+        } else {
+            exe.to_path_buf()
+        };
+    }
+    std::env::split_paths(path)
+        .map(|directory| directory.join(called))
+        .find(|candidate| candidate.is_file() && same(candidate))
+        .unwrap_or_else(|| exe.to_path_buf())
+}
+
 /// Writes the file and runs the commands. Returns what was done, line by line.
 pub fn install(plan: &Plan) -> Result<Vec<String>, String> {
     let mut done = Vec::new();
@@ -466,6 +530,87 @@ mod tests {
             ])]
         );
         assert_eq!(launchd.commands[0][1], "bootstrap");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_service_points_to_the_path_the_user_calls_when_it_leads_to_the_same_file() {
+        use std::ffi::OsStr;
+        use std::os::unix::fs::symlink;
+        let directory = tempfile::tempdir().unwrap();
+        let version = directory.path().join("Cellar/tripplug-0.1");
+        let bin = directory.path().join("bin");
+        let other = directory.path().join("other");
+        for dir in [&version, &bin, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(version.join("tripplug"), "x").unwrap();
+        std::fs::write(other.join("tripplug"), "y").unwrap();
+        symlink(version.join("tripplug"), bin.join("tripplug")).unwrap();
+        let exe = version.join("tripplug").canonicalize().unwrap();
+        let path = std::env::join_paths([&other, &bin]).unwrap();
+        assert_eq!(
+            program_to_write(OsStr::new("tripplug"), &path, &exe),
+            bin.join("tripplug"),
+            "the name as called, found on the path, leads to the same file; the first one does not"
+        );
+        assert_eq!(
+            program_to_write(bin.join("tripplug").as_os_str(), OsStr::new(""), &exe),
+            bin.join("tripplug")
+        );
+        assert_eq!(
+            program_to_write(OsStr::new("tripplug"), OsStr::new(""), &exe),
+            exe,
+            "not found: the real place"
+        );
+        assert_eq!(
+            program_to_write(other.join("tripplug").as_os_str(), &path, &exe),
+            exe,
+            "called by a path that leads elsewhere"
+        );
+        assert_eq!(
+            program_to_write(OsStr::new("tripplug"), OsStr::new("bin"), &exe),
+            exe,
+            "a relative place on the path is not trusted"
+        );
+    }
+
+    #[test]
+    fn the_program_in_a_file_of_the_service_is_found_again() {
+        let hostile = Path::new("/opt/a b/\"q\" & <x>/tripplug");
+        let args = words(&["on", "--service"]);
+        assert_eq!(
+            program_in_file(Manager::Systemd, &unit_text(hostile, &args)).as_deref(),
+            Some(hostile)
+        );
+        assert_eq!(
+            program_in_file(Manager::Launchd, &plist_text(hostile, &args)).as_deref(),
+            Some(hostile)
+        );
+        assert_eq!(program_in_file(Manager::Systemd, "nothing"), None);
+        assert_eq!(program_in_file(Manager::Tasks, "x"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_step_that_runs_first_is_really_run() {
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("stopped-the-old-one");
+        let plan = Plan {
+            file: None,
+            content: String::new(),
+            before: vec![words(&[
+                "/bin/sh",
+                "-c",
+                &format!("echo x > '{}'; exit 5", marker.display()),
+            ])],
+            commands: vec![words(&["/bin/sh", "-c", "exit 0"])],
+        };
+        assert!(install(&plan).is_ok());
+        assert!(
+            marker.exists(),
+            "the old one is stopped before the new one starts"
+        );
     }
 
     #[test]

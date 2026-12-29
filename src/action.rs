@@ -621,6 +621,13 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A test beside this one that starts a program holds the file open for a moment.
+        while Command::new(&file)
+            .status()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::ExecutableFileBusy)
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         file.display().to_string()
     }
 

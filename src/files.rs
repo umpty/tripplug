@@ -102,6 +102,17 @@ pub fn clear_state(files: &[PathBuf], control: &Path, all: bool) -> Result<Vec<S
     if stays {
         lines.push("tripplug service remove --all removes these too".into());
     }
+    if all {
+        let mut parents: Vec<&Path> = files.iter().filter_map(|file| file.parent()).collect();
+        parents.extend(control.parent());
+        parents.sort();
+        parents.dedup();
+        for parent in parents {
+            if fs::remove_dir(parent).is_ok() {
+                lines.push(format!("removed {}", parent.display()));
+            }
+        }
+    }
     Ok(lines)
 }
 
@@ -166,6 +177,26 @@ mod tests {
                 0o600
             );
         }
+    }
+
+    #[test]
+    fn with_all_the_empty_directories_go_too_and_a_directory_with_something_else_stays() {
+        let directory = tempfile::tempdir().unwrap();
+        let (config, state) = (directory.path().join("cfg"), directory.path().join("state"));
+        fs::create_dir(&config).unwrap();
+        fs::create_dir(&state).unwrap();
+        let files = vec![config.join("known.json"), state.join("tripplug.log")];
+        let control = state.join("control.json");
+        for file in files.iter().chain([&control]) {
+            fs::write(file, "x").unwrap();
+        }
+        fs::write(config.join("somebody-elses.txt"), "x").unwrap();
+        let lines = clear_state(&files, &control, true).unwrap();
+        assert!(!state.exists(), "empty: {lines:?}");
+        assert!(config.exists(), "something else is in it");
+        assert!(config.join("somebody-elses.txt").exists());
+        let kept = clear_state(&files, &control, false).unwrap();
+        assert_eq!(kept, Vec::<String>::new());
     }
 
     #[test]
