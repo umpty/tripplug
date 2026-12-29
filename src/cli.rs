@@ -1434,6 +1434,39 @@ mod tests {
         assert_eq!(live.refresh(), None, "a damaged list is not taken");
     }
 
+    #[test]
+    fn a_reload_makes_the_list_be_read_again_even_when_it_looks_the_same() {
+        let directory = tempfile::tempdir().unwrap();
+        let known_path = directory.path().join("known.json");
+        Known::from_devices(&[crate::device::tests::device("a", "1:2")])
+            .save(&known_path)
+            .unwrap();
+        let control_path = directory.path().join("control.json");
+        let server = Server::start(control_path.clone()).unwrap();
+        let mut live = Live::new(
+            Some(server),
+            directory.path().join("settings.json"),
+            known_path,
+        );
+        assert_eq!(live.refresh(), None);
+        let asker = thread::spawn(move || control::ask(&control_path, Request::Reload));
+        let mut answered = false;
+        for _ in 0..200 {
+            live.serve(&mut |_| {
+                answered = true;
+                Response::Done("ok".into())
+            });
+            if answered {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(answered);
+        assert!(asker.join().unwrap().is_ok());
+        assert!(live.refresh().is_some());
+        live.end();
+    }
+
     /// Waits a little for real, so that a question from another thread can come.
     struct Sleepy(Script);
     impl Source for Sleepy {

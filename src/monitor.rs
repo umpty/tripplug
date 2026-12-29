@@ -502,6 +502,7 @@ pub(crate) mod fake {
     pub(crate) struct FakeClock {
         pub(crate) awake: Rc<Cell<Duration>>,
         pub(crate) asleep: Rc<Cell<Duration>>,
+        pub(crate) back: Rc<Cell<Duration>>,
         base: SystemTime,
     }
 
@@ -510,6 +511,7 @@ pub(crate) mod fake {
             Self {
                 awake: Rc::new(Cell::new(Duration::ZERO)),
                 asleep: Rc::new(Cell::new(Duration::ZERO)),
+                back: Rc::new(Cell::new(Duration::ZERO)),
                 base: SystemTime::UNIX_EPOCH + Duration::from_hours(500_000),
             }
         }
@@ -521,7 +523,7 @@ pub(crate) mod fake {
         }
 
         fn wall(&self) -> SystemTime {
-            self.base + self.awake.get() + self.asleep.get()
+            self.base + self.awake.get() + self.asleep.get() - self.back.get()
         }
     }
 
@@ -534,6 +536,8 @@ pub(crate) mod fake {
         pub(crate) alive: bool,
         /// When the computer sleeps, and for how long.
         pub(crate) sleeps: VecDeque<(Duration, Duration)>,
+        /// When the clock of the wall is set back, and by how much.
+        pub(crate) set_backs: VecDeque<(Duration, Duration)>,
         /// What the looks give from a time on. Used before the sequence of looks.
         pub(crate) timeline: Vec<(Duration, Result<Vec<Reading>, String>)>,
     }
@@ -547,6 +551,7 @@ pub(crate) mod fake {
                 looked_at: Vec::new(),
                 alive: true,
                 sleeps: VecDeque::new(),
+                set_backs: VecDeque::new(),
                 timeline: Vec::new(),
             }
         }
@@ -589,6 +594,14 @@ pub(crate) mod fake {
                 self.clock.awake.set(now.max(at));
                 self.clock.asleep.set(self.clock.asleep.get() + length);
                 self.sleeps.pop_front();
+                return Ok(None);
+            }
+            if let Some((at, by)) = self.set_backs.front().copied()
+                && at <= now + timeout
+            {
+                self.clock.awake.set(now.max(at));
+                self.clock.back.set(self.clock.back.get() + by);
+                self.set_backs.pop_front();
                 return Ok(None);
             }
             if let Some((at, _)) = self.notices.front()

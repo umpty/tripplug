@@ -1222,6 +1222,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_pause_ends_by_the_time_awake_when_the_clock_is_set_back() {
+        let mut case = Case::new(vec![read("k", "1:2#mine")], rules(Some(Action::Lock), &[]));
+        case.around
+            .requests
+            .push((Duration::from_secs(1), Request::Pause(3600)));
+        case.script
+            .set_backs
+            .push_back((Duration::from_secs(10), Duration::from_secs(7200)));
+        stranger_at(&mut case, 3700);
+        case.seconds = 3800;
+        let (result, lines) = case.run();
+        assert_eq!(result.unwrap().done, [Action::Lock], "{lines:?}");
+    }
+
+    #[test]
     fn a_stranger_in_the_place_of_the_cord_that_goes_again_does_not_stop_the_switch_off() {
         let mut case = Case::new(
             vec![read("c", "5:6#cord")],

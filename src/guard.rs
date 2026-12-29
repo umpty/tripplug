@@ -403,6 +403,19 @@ mod tests {
     }
 
     #[test]
+    fn a_device_that_goes_does_not_erase_a_lock_that_has_not_worked() {
+        let mut guard = guard();
+        guard.trigger(stranger("a"), Reason::UnknownDevice, Some(WAIT), T0);
+        guard.lock_result(false, T0);
+        guard.resolve(&stranger("a"));
+        assert_eq!(guard.phase(), Triggered);
+        assert_eq!(guard.due(T0 + RETRY_LOCK), [Effect::Lock]);
+        guard.lock_result(true, T0 + RETRY_LOCK);
+        assert_eq!(guard.phase(), Guarding);
+        assert_eq!(guard.due(T0 + WAIT), []);
+    }
+
+    #[test]
     fn a_reason_that_is_over_takes_away_only_itself() {
         let mut guard = guard();
         guard.trigger(Key::Cord(cord()), Reason::CordGone, Some(WAIT), T0);

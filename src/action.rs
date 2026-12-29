@@ -21,6 +21,12 @@ const LOCKED_WITHIN: Duration = Duration::from_millis(1500);
 /// Set in the environment of every test: the commands of the system are then refused.
 pub const FORBID: &str = "TRIPPLUG_FORBID_SYSTEM_ACTIONS";
 
+/// Set by hand in a virtual machine, for the one test that really locks there.
+#[cfg(test)]
+const REAL_IN_A_VM: &str = "TRIPPLUG_REAL_LOCK_IN_A_VM";
+#[cfg(not(test))]
+const REAL_IN_A_VM: &str = "TRIPPLUG_NEVER_SET_THIS";
+
 type Argv = Vec<String>;
 
 pub struct SystemActor {
@@ -85,13 +91,19 @@ fn builtin_lock(path: &str) -> (Vec<Argv>, Option<String>) {
             None,
         );
     }
+    let session = if find_program("loginctl", path).is_some() {
+        session_of_user()
+    } else {
+        None
+    };
+    lock_commands(path, session)
+}
+
+/// The commands that lock on Linux, for a session of the user and the programs in `path`.
+fn lock_commands(path: &str, session: Option<String>) -> (Vec<Argv>, Option<String>) {
     let mut list = Vec::new();
-    let mut session = None;
-    if find_program("loginctl", path).is_some() {
-        session = session_of_user();
-        if let Some(id) = &session {
-            list.push(words(&[&["loginctl", "--no-ask-password", "lock-session", id]]).remove(0));
-        }
+    if let Some(id) = &session {
+        list.push(words(&[&["loginctl", "--no-ask-password", "lock-session", id]]).remove(0));
     }
     for command in [
         &["xdg-screensaver", "lock"][..],
@@ -196,7 +208,10 @@ impl SystemActor {
             &self.custom_off
         };
         assert!(
-            !(cfg!(test) && own.is_empty() && !self.forbid_builtin),
+            !(cfg!(test)
+                && own.is_empty()
+                && !self.forbid_builtin
+                && std::env::var_os(REAL_IN_A_VM).is_none()),
             "a test reached the real action of the system"
         );
     }
@@ -339,6 +354,56 @@ mod tests {
         assert!(builtin_off().iter().all(|command| !command.is_empty()));
         let (lock, _) = builtin_lock("");
         assert_ne!(lock, builtin_off());
+    }
+
+    #[test]
+    #[ignore = "locks the computer: only by hand in a virtual machine"]
+    fn the_lock_of_the_system_really_locks() {
+        assert!(
+            std::env::var_os(REAL_IN_A_VM).is_some(),
+            "set {REAL_IN_A_VM} in a virtual machine"
+        );
+        let mut actor = SystemActor::new(&Commands::default(), false);
+        println!("lock with: {}", actor.describe(Action::Lock));
+        let result = actor.act(Action::Lock);
+        println!("result: {result:?}");
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_lock_on_linux_is_the_session_of_the_user_and_then_the_desktop_and_nothing_else() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let directory = tempfile::tempdir().unwrap();
+        for name in ["xdg-screensaver", "gnome-screensaver-command"] {
+            let file = directory.path().join(name);
+            std::fs::write(&file, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = directory.path().to_str().unwrap();
+        let (list, session) = lock_commands(path, Some("c2".into()));
+        assert_eq!(session.as_deref(), Some("c2"));
+        assert_eq!(
+            list,
+            words(&[
+                &["loginctl", "--no-ask-password", "lock-session", "c2"],
+                &["xdg-screensaver", "lock"],
+                &["gnome-screensaver-command", "--lock"],
+            ])
+        );
+        let (list, _) = lock_commands(path, None);
+        assert_eq!(
+            list,
+            words(&[
+                &["xdg-screensaver", "lock"],
+                &["gnome-screensaver-command", "--lock"],
+            ])
+        );
+        let (list, _) = lock_commands("", Some("c2".into()));
+        assert_eq!(
+            list,
+            words(&[&["loginctl", "--no-ask-password", "lock-session", "c2"]])
+        );
     }
 
     #[test]
