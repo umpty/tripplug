@@ -368,6 +368,17 @@ pub(crate) mod tests {
         }
     }
 
+    /// Not paused for the first `n` questions, then paused.
+    struct PausedAfter(std::cell::Cell<u32>);
+
+    impl Around for PausedAfter {
+        fn paused(&mut self) -> bool {
+            let left = self.0.get();
+            self.0.set(left.saturating_sub(1));
+            left == 0
+        }
+    }
+
     struct Paused(bool);
 
     impl Around for Paused {
@@ -686,6 +697,87 @@ pub(crate) mod tests {
                 .any(|line| line.contains("would do nothing: paused")),
             "{lines:?}"
         );
+    }
+
+    #[test]
+    fn a_pause_that_begins_during_the_grace_time_stops_the_switch_off() {
+        let mut case = Case::new(
+            vec![read("c", "5:6#cord")],
+            rules(None, &[("5:6#cord", Action::Off)]),
+        );
+        case.script
+            .timeline
+            .push((Duration::from_secs(350), Ok(vec![])));
+        case.script
+            .notices
+            .push_back((Duration::from_secs(350), removed()));
+        let (mut monitor, readings) =
+            Monitor::start(case.script, case.clock.clone(), Duration::from_secs(10)).unwrap();
+        let settings = Settings {
+            format: Format::Text,
+            known: Some(&case.known),
+            rules: Some(&case.rules),
+            safety: SAFE,
+            duration: Some(Duration::from_secs(400)),
+        };
+        let mut sink = Lines(Rc::clone(&case.log), false);
+        let mut recorder = Recorder {
+            log: Rc::clone(&case.log),
+            fail: vec![],
+        };
+        let outcome = watch(
+            &mut monitor,
+            &readings,
+            &settings,
+            Some(&mut recorder),
+            &mut sink,
+            &mut PausedAfter(std::cell::Cell::new(1)),
+        )
+        .unwrap();
+        assert_eq!(outcome.done, []);
+        assert!(
+            case.log
+                .borrow()
+                .iter()
+                .any(|line| line.contains("cancelled: paused"))
+        );
+    }
+
+    #[test]
+    fn a_stranger_in_the_place_of_the_cord_that_goes_again_does_not_stop_the_switch_off() {
+        let mut case = Case::new(
+            vec![read("c", "5:6#cord")],
+            rules(Some(Action::Lock), &[("5:6#cord", Action::Off)]),
+        );
+        case.known = Known::from_devices(&[device("c", "5:6#cord"), device("k", "1:2#mine")]);
+        case.script
+            .timeline
+            .push((Duration::from_secs(350), Ok(vec![])));
+        case.script
+            .timeline
+            .push((Duration::from_secs(352), Ok(vec![read("c", "9:9#evil")])));
+        case.script
+            .timeline
+            .push((Duration::from_secs(354), Ok(vec![])));
+        case.script
+            .notices
+            .push_back((Duration::from_secs(350), removed()));
+        case.script.notices.push_back((
+            Duration::from_secs(352),
+            Notice {
+                added: true,
+                slot: Some("c".into()),
+                vendor: None,
+                product: None,
+            },
+        ));
+        case.script
+            .notices
+            .push_back((Duration::from_secs(354), removed()));
+        let (result, lines) = case.run();
+        let done = result.unwrap().done;
+        assert!(done.contains(&Action::Off), "{done:?} {lines:?}");
+        assert!(done.contains(&Action::Lock), "{done:?}");
     }
 
     #[test]

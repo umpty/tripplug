@@ -144,6 +144,7 @@ fn a_list_that_cannot_be_used_stops_every_command_and_is_not_written_over() {
             vec!["learn", "--known", known],
             vec!["watch", "--for", "1", "--known", known],
             vec!["test", "--unknown", "lock", "--for", "1", "--known", known],
+            vec!["on", "--unknown", "lock", "--for", "1", "--known", known],
         ] {
             let run = home.run(&arguments);
             assert_eq!(run.code, Some(1), "{arguments:?}: {}", run.stderr);

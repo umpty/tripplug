@@ -14,6 +14,7 @@ fn refused(arguments: &[&str], message: &str) {
 #[test]
 fn a_guard_needs_something_to_guard() {
     refused(&["test"], "nothing to guard");
+    refused(&["on", "--for", "1"], "nothing to guard");
 }
 
 #[test]
@@ -63,4 +64,12 @@ fn there_is_no_command_that_deletes_wipes_or_restarts() {
     ] {
         refused(&[name], "unrecognized subcommand");
     }
+}
+
+#[test]
+fn a_pause_is_a_length_of_time_within_the_limit() {
+    for bad in ["0m", "13h", "x", "10", "1.5h"] {
+        refused(&["pause", bad], "is not a length of time");
+    }
+    refused(&["pause", "10m", "--end"], "cannot be used with");
 }

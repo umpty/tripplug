@@ -1,26 +1,30 @@
 //! The command line: arguments in, output and exit code out.
 
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use clap::{Args, CommandFactory, Parser, Subcommand};
 
+use crate::action::{FORBID, SystemActor};
 use crate::device::{Device, Identity, escape};
 use crate::error::Error;
 use crate::known::Known;
 use crate::monitor::{Monitor, Reading, SystemClock};
 use crate::paths;
 use crate::policy::{Action, Cord, Rules, Safety};
+use crate::probe;
 use crate::report::{
-    Format, device_json, device_line, json_line, unreadable_json, unreadable_line,
+    Format, device_json, device_line, json_line, time, unreadable_json, unreadable_line,
 };
-use crate::run::{self, Alone, Failure, Settings as RunSettings, Sink};
+use crate::run::{self, Actor, Alone, Around, Failure, Settings as RunSettings, Sink};
+use crate::settings::{self, Settings};
+use crate::state::{BEAT, Health, Log, State};
 use crate::system::{self, System};
 
 const WRONG_USAGE: u8 = 2;
@@ -37,14 +41,16 @@ Examples:
   tripplug list
   tripplug learn
   tripplug test --unknown lock --cord 046d:c52b#C2A04F11 lock
+  tripplug on --unknown lock
 
-Nothing here locks, switches off or changes anything but the list of known
-devices. Nothing is ever deleted, wiped or overwritten.
+list, learn, watch, test and status change nothing but the list of known
+devices. on locks the computer, and switches it off only when the settings
+allow it. Nothing is ever deleted, wiped or overwritten.
 
 Exit codes:
   0    done
   1    refused to start, or the devices cannot be read or watched, or a file
-       of this program cannot be used, or the output was closed
+       of this program cannot be used, or the output was closed, or not running
   2    wrong usage";
 
 const LIST_HELP: &str = "\
@@ -98,23 +104,45 @@ Example:
   tripplug watch --for 60 --json";
 
 const TEST_HELP: &str = "\
-Watches like watch, and shows what a guard would do at each change. Nothing is
-locked, switched off or changed.
+Watches like watch, and shows exactly what on would do at each change, with the
+same rules and the same checks at the start. Nothing is locked, switched off or
+changed.
 
 --unknown ACTION       a device that is not known is plugged in, or cannot be
                        read. What is there at the start is named, not acted on
 --cord DEVICE ACTION   the device is gone. It needs a serial number, as list
                        shows it, and has to be plugged in and learned. ACTION
                        is lock or off. Repeatable
-
-It refuses to start without a list of known devices, and with a cord that is not
-plugged in, has no serial number or looks like another device.
+--settings FILE        the settings, as for on
 
 With --json the fields of watch, and would: null, or the action, the reason,
 after_seconds and why a switch off is a lock.
 
 Example:
   tripplug test --unknown lock --cord 046d:c52b#C2A04F11 lock";
+
+const ON_HELP: &str = "\
+Guards the computer: when a device that is not known appears, or a cord goes, it
+locks the computer. Run it as a service of the system, so that it starts with the
+computer. It says at the start what it watches, what it does, and what is not
+safe on this machine.
+
+The default action is lock. Off switches the computer off, and only when
+allow-off was confirmed once. Off never happens within 300 s after the start of
+this program or after waking up (it locks then), and waits 10 s before it
+happens: a cord that is back stops it, and so does a pause. When off fails it
+locks. A look that fails is tried again every second and named, and never counts
+as a device that is gone.
+
+Devices that are there at the start are named and never acted on. It refuses to
+start without a list of known devices, with a cord that is not plugged in, has no
+serial number or looks like another device. Nothing is deleted, wiped or
+overwritten. It keeps a log, and tells status that it runs.
+
+--unknown, --cord, --settings, --for and --rescan are as for test.
+
+Example:
+  tripplug on --unknown lock";
 
 #[derive(Parser)]
 #[command(
@@ -141,9 +169,18 @@ enum Command {
     /// Show each device that is plugged in or unplugged
     #[command(after_help = WATCH_HELP)]
     Watch(WatchArgs),
-    /// Show what would happen at each change, and do nothing
+    /// Show what on would do at each change, and do nothing
     #[command(after_help = TEST_HELP)]
     Test(ActArgs),
+    /// Guard the computer
+    #[command(after_help = ON_HELP)]
+    On(ActArgs),
+    /// Ask whether on runs, and when it last saw the devices
+    Status(StatusArgs),
+    /// Stop on from acting for a time
+    Pause(PauseArgs),
+    /// Allow on to switch the computer off, and confirm it once
+    AllowOff(AllowArgs),
     /// Print a completion script
     Completions { shell: clap_complete::Shell },
     /// Print the manual page
@@ -218,6 +255,38 @@ struct ActArgs {
     /// What happens when this device goes: DEVICE ACTION
     #[arg(long, num_args = 2, value_names = ["DEVICE", "ACTION"], action = clap::ArgAction::Append)]
     cord: Vec<String>,
+    /// The settings
+    #[arg(long, value_name = "FILE")]
+    settings: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct StatusArgs {
+    /// One JSON object
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct PauseArgs {
+    /// How long: 90s, 10m or 2h, at most 12h
+    length: Option<String>,
+    /// End the pause now
+    #[arg(long, conflicts_with = "length")]
+    end: bool,
+}
+
+#[derive(Args)]
+struct AllowArgs {
+    /// Do not ask: the confirmation is given
+    #[arg(long)]
+    yes: bool,
+    /// Take the permission back
+    #[arg(long, conflicts_with = "yes")]
+    revoke: bool,
+    /// The settings
+    #[arg(long, value_name = "FILE")]
+    settings: Option<PathBuf>,
 }
 
 fn parse_action(text: &str) -> Result<Action, Error> {
@@ -284,7 +353,11 @@ pub fn main() -> ExitCode {
         Command::List(args) => run_list(&args),
         Command::Learn(args) => run_learn(&args),
         Command::Watch(args) => run_watch(&args),
-        Command::Test(args) => run_test(&args),
+        Command::Test(args) => run_act(&args, false),
+        Command::On(args) => run_act(&args, true),
+        Command::Status(args) => run_status(&args),
+        Command::Pause(args) => run_pause(&args),
+        Command::AllowOff(args) => run_allow_off(&args),
         Command::Completions { shell } => print(&completions(shell)),
         Command::Man => manual().and_then(|page| print(&page)),
     };
@@ -477,10 +550,11 @@ struct Pipe {
     sender: SyncSender<String>,
     closed: Arc<AtomicBool>,
     dropped: usize,
+    log: Option<Log>,
 }
 
 impl Pipe {
-    fn start() -> Self {
+    fn start(log: Option<Log>) -> Self {
         let (sender, receiver) = mpsc::sync_channel::<String>(QUEUE);
         let closed = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&closed);
@@ -498,6 +572,7 @@ impl Pipe {
             sender,
             closed,
             dropped: 0,
+            log,
         }
     }
 
@@ -511,6 +586,11 @@ impl Pipe {
 
 impl Sink for Pipe {
     fn line(&mut self, text: &str) {
+        if let Some(log) = &mut self.log
+            && let Some(problem) = log.line(text, SystemTime::now())
+        {
+            complain(&problem);
+        }
         if self.dropped > 0 {
             let note = format!(
                 "{} lines were not shown, because the output does not keep up",
@@ -542,10 +622,10 @@ fn run_watch(args: &WatchArgs) -> Result<ExitCode, Failure> {
         format: args.shared.format(),
         known: known.as_ref(),
         rules: None,
-        safety: SAFETY,
+        safety: safety(&Settings::default()),
         duration: args.timing.duration.map(Duration::from_secs),
     };
-    let mut pipe = Pipe::start();
+    let mut pipe = Pipe::start(None);
     run::watch(
         &mut monitor,
         &readings,
@@ -565,46 +645,126 @@ fn start(timing: &Timing) -> Result<(Monitor<System, SystemClock>, Vec<Reading>)
     )
 }
 
-/// What a test assumes: switching off is allowed, and it waits as on does. The settings
-/// that say whether it really is come with the program that acts.
-const SAFETY: Safety = Safety {
-    off_allowed: true,
-    holdoff: HOLDOFF,
-    grace: GRACE,
-};
+fn safety(settings: &Settings) -> Safety {
+    Safety {
+        off_allowed: settings.off_allowed(),
+        holdoff: HOLDOFF,
+        grace: GRACE,
+    }
+}
 
-fn describe_rules(rules: &Rules) -> Vec<String> {
+struct Beat {
+    state: State,
+    state_path: PathBuf,
+    pause_path: PathBuf,
+    last: Instant,
+    told: bool,
+}
+
+impl Around for Beat {
+    fn paused(&mut self) -> bool {
+        settings::paused(&self.pause_path, SystemTime::now())
+    }
+
+    fn alive(&mut self, seen: SystemTime, blind: bool) {
+        if self.last.elapsed() < BEAT {
+            return;
+        }
+        self.last = Instant::now();
+        self.state.mark(seen, blind);
+        if let Err(error) = self.state.save(&self.state_path)
+            && !self.told
+        {
+            self.told = true;
+            complain(&format!("status cannot be told that this runs: {error}"));
+        }
+    }
+}
+
+/// Everything that test and on check before they start, and what they start with.
+struct Armed {
+    rules: Rules,
+    known: Known,
+    settings: Settings,
+    monitor: Monitor<System, SystemClock>,
+    readings: Vec<Reading>,
+    known_path: PathBuf,
+}
+
+fn arm(args: &ActArgs) -> Result<Armed, Error> {
+    let rules = args.rules()?;
+    let known_path = known_path(args.shared.known.as_ref())?;
+    let known = Known::load_to_act(&known_path)?;
+    let settings = Settings::load(&file(args.settings.as_ref(), true, "settings.json")?)?;
+    if rules.wants_off() && !settings.off_allowed() {
+        return Err(Error::Refused(
+            "switching off is not allowed in the settings. Use lock, or run tripplug allow-off and confirm it once".into(),
+        ));
+    }
+    let (monitor, readings) = start(&args.timing)?;
+    let present = devices_of(&readings);
+    for cord in &rules.cords {
+        if let Some(problem) = known.cord_problem(&cord.device, &present) {
+            return Err(Error::Refused(format!(
+                "the cord cannot be used: {problem}"
+            )));
+        }
+    }
+    Ok(Armed {
+        rules,
+        known,
+        settings,
+        monitor,
+        readings,
+        known_path,
+    })
+}
+
+fn describe_rules(rules: &Rules, actor: Option<&SystemActor>) -> Vec<String> {
     let mut lines = Vec::new();
+    let how = |action: Action| {
+        actor.map_or_else(String::new, |actor| {
+            format!(" (command: {})", actor.describe(action))
+        })
+    };
     if let Some(action) = rules.unknown {
         lines.push(format!(
-            "a device that is not known, or cannot be read, appears: {action}"
+            "a device that is not known, or cannot be read, appears: {action}{}",
+            how(action)
         ));
     }
     for cord in &rules.cords {
-        lines.push(format!("the cord {} goes: {}", cord.device, cord.action));
+        lines.push(format!(
+            "the cord {} goes: {}{}",
+            cord.device,
+            cord.action,
+            how(cord.action)
+        ));
     }
     lines
 }
 
-fn run_test(args: &ActArgs) -> Result<ExitCode, Failure> {
-    let rules = args.rules()?;
-    let known_path = known_path(args.shared.known.as_ref())?;
-    let known = Known::load_to_act(&known_path)?;
-    let (mut monitor, readings) = start(&args.timing)?;
-    let present = devices_of(&readings);
-    for cord in &rules.cords {
-        if let Some(problem) = known.cord_problem(&cord.device, &present) {
-            return Err(Error::Refused(format!("the cord cannot be used: {problem}")).into());
-        }
-    }
-    say(&"testing: nothing is locked or switched off");
+fn announce(
+    acting: bool,
+    rules: &Rules,
+    known: &Known,
+    known_path: &std::path::Path,
+    readings: &[Reading],
+    actor: &SystemActor,
+) {
+    let present = devices_of(readings);
+    say(&if acting {
+        "on: guarding this computer".to_string()
+    } else {
+        "testing: nothing is locked or switched off".to_string()
+    });
     say(&format!(
         "watching {}, known list {} ({})",
         count(present.len(), "device", "devices"),
         known_path.display(),
         count(known.len(), "entry", "entries")
     ));
-    for line in describe_rules(&rules) {
+    for line in describe_rules(rules, Some(actor)) {
         say(&format!("when {line}"));
     }
     if rules.wants_off() {
@@ -629,31 +789,197 @@ fn run_test(args: &ActArgs) -> Result<ExitCode, Failure> {
             count(unknown_here, "device is", "devices are")
         ));
     }
+    for thing in probe::unsafe_things() {
+        say(&format!("not safe on this machine: {thing}"));
+    }
     if let Some(caveat) = system::caveat() {
         say(&format!("tripplug: {caveat}"));
     }
-    let settings = RunSettings {
+}
+
+fn run_act(args: &ActArgs, acting: bool) -> Result<ExitCode, Failure> {
+    let Armed {
+        rules,
+        known,
+        settings,
+        mut monitor,
+        readings,
+        known_path,
+    } = arm(args)?;
+    let forbid = std::env::var_os(FORBID).is_some();
+    let mut actor = SystemActor::new(&settings.commands, forbid);
+    announce(acting, &rules, &known, &known_path, &readings, &actor);
+    let state_dir = paths::directory(false, env);
+    let mut beat = state_dir.as_ref().map(|directory| Beat {
+        state: State::new(
+            describe_rules(&rules, None).join("; "),
+            Duration::from_secs(args.timing.rescan),
+            SystemTime::now(),
+        ),
+        state_path: directory.join("state.json"),
+        pause_path: directory.join("pause.json"),
+        last: Instant::now()
+            .checked_sub(BEAT)
+            .unwrap_or_else(Instant::now),
+        told: false,
+    });
+    let log = (acting)
+        .then(|| {
+            state_dir
+                .as_ref()
+                .map(|directory| Log::open(directory.join("tripplug.log")))
+        })
+        .flatten();
+    if acting && log.is_none() {
+        say(&"there is no place for the log: set HOME");
+    }
+    let mut pipe = Pipe::start(log);
+    if acting {
+        pipe.line(&format!("started, pid {}", std::process::id()));
+    }
+    let run_settings = RunSettings {
         format: args.shared.format(),
         known: Some(&known),
         rules: Some(&rules),
-        safety: SAFETY,
+        safety: safety(&settings),
         duration: args.timing.duration.map(Duration::from_secs),
     };
-    let mut pipe = Pipe::start();
+    let actor_ref: Option<&mut dyn Actor> = if acting { Some(&mut actor) } else { None };
+    let mut alone = Alone;
+    let around: &mut dyn Around = match beat.as_mut() {
+        Some(beat) => beat,
+        None => &mut alone,
+    };
     run::watch(
         &mut monitor,
         &readings,
-        &settings,
-        None,
+        &run_settings,
+        actor_ref,
         &mut pipe,
-        &mut Alone,
+        around,
     )?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_status(args: &StatusArgs) -> Result<ExitCode, Failure> {
+    let directory = paths::directory(false, env)
+        .ok_or_else(|| Error::Usage("there is no place for the state: set HOME".into()))?;
+    let state = State::load(&directory.join("state.json"))?;
+    let now = SystemTime::now();
+    let (running, text, detail) = match &state {
+        None => (
+            false,
+            "not running: on has not been started on this computer".to_string(),
+            None,
+        ),
+        Some(state) => match state.health(now, crate::state::is_this_program) {
+            Health::Running => (true, "running".to_string(), Some(state)),
+            Health::Stuck(why) => (false, format!("not working: {why}"), Some(state)),
+            Health::NotRunning(why) => (false, format!("not running: {why}"), Some(state)),
+        },
+    };
+    let pause = settings::until(&directory.join("pause.json")).filter(|until| *until > now);
+    if args.json {
+        let value = serde_json::json!({
+            "running": running,
+            "status": text,
+            "pid": detail.map(|state| state.pid),
+            "seen_unix": detail.map(|state| state.seen),
+            "started_unix": detail.map(|state| state.started),
+            "rules": detail.map(|state| state.rules.clone()),
+            "paused_until": pause.map(time),
+        });
+        writeln!(io::stdout(), "{}", json_line(&value))?;
+    } else {
+        let mut out = io::stdout().lock();
+        writeln!(out, "{text}")?;
+        if let Some(state) = detail {
+            let ago = now
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs())
+                .saturating_sub(state.seen);
+            writeln!(
+                out,
+                "pid {}, last saw the list of devices {} s ago",
+                state.pid, ago
+            )?;
+            writeln!(out, "guards: {}", state.rules)?;
+        }
+        if let Some(until) = pause {
+            writeln!(out, "paused until {}", time(until))?;
+        }
+    }
+    Ok(if running {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+fn run_pause(args: &PauseArgs) -> Result<ExitCode, Failure> {
+    let directory = paths::directory(false, env)
+        .ok_or_else(|| Error::Usage("there is no place for the state: set HOME".into()))?;
+    let path = directory.join("pause.json");
+    let now = SystemTime::now();
+    if args.end {
+        settings::end_pause(&path)?;
+        say(&"the pause is over");
+    } else if let Some(length) = &args.length {
+        let span = settings::parse_span(length).map_err(Error::Usage)?;
+        let end = settings::pause(&path, span, now)?;
+        say(&format!(
+            "paused until {}: on does nothing until then",
+            time(end)
+        ));
+    } else if let Some(until) = settings::until(&path).filter(|until| *until > now) {
+        say(&format!("paused until {}", time(until)));
+    } else {
+        say(&"not paused");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Only the word `off` confirms that switching off may happen.
+fn confirms(answer: &str) -> bool {
+    answer.trim() == "off"
+}
+
+fn run_allow_off(args: &AllowArgs) -> Result<ExitCode, Failure> {
+    let path = file(args.settings.as_ref(), true, "settings.json")?;
+    let mut settings = Settings::load(&path)?;
+    if args.revoke {
+        settings.forbid_off();
+        settings.save(&path)?;
+        say(&"switching off is not allowed any more");
+        return Ok(ExitCode::SUCCESS);
+    }
+    if !args.yes {
+        if !io::stdin().is_terminal() {
+            return Err(Error::Usage(
+                "this asks for a confirmation: run it in a terminal, or give --yes".into(),
+            )
+            .into());
+        }
+        say(&"Switching off loses work that is not saved, in every program. Type off to allow it:");
+        let mut answer = String::new();
+        io::stdin().read_line(&mut answer)?;
+        if !confirms(&answer) {
+            return Err(Error::Refused("not confirmed, nothing changed".into()).into());
+        }
+    }
+    settings.allow_off(SystemTime::now());
+    settings.save(&path)?;
+    say(&format!(
+        "switching off is allowed, in {}. Locking stays the default",
+        path.display()
+    ));
     Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::Commands;
 
     fn act(unknown: Option<&str>, cord: &[&str]) -> ActArgs {
         ActArgs {
@@ -667,6 +993,7 @@ mod tests {
             },
             unknown: unknown.map(Into::into),
             cord: cord.iter().map(ToString::to_string).collect(),
+            settings: None,
         }
     }
 
@@ -718,6 +1045,15 @@ mod tests {
     }
 
     #[test]
+    fn only_the_word_off_confirms() {
+        assert!(confirms("off\n"));
+        assert!(confirms("  off "));
+        for answer in ["", "\n", "y", "yes", "OFF", "of", "off now", "o ff"] {
+            assert!(!confirms(answer), "{answer:?}");
+        }
+    }
+
+    #[test]
     fn counts_in_words() {
         assert_eq!(count(1, "device", "devices"), "1 device");
         assert_eq!(count(0, "device", "devices"), "0 devices");
@@ -739,12 +1075,15 @@ mod tests {
                 action: Action::Off,
             }],
         };
+        let lines = describe_rules(&rules, None);
         assert_eq!(
-            describe_rules(&rules),
+            lines,
             [
                 "a device that is not known, or cannot be read, appears: lock",
                 "the cord 0001:0002#s goes: off"
             ]
         );
+        let actor = SystemActor::new(&Commands::default(), true);
+        assert!(describe_rules(&rules, Some(&actor))[0].contains("command: none"));
     }
 }

@@ -32,9 +32,9 @@ fn all(directory: &str) -> Vec<(String, String)> {
 }
 
 #[test]
-fn only_one_file_starts_a_program() {
+fn only_two_files_start_a_program() {
     for (path, text) in all("src") {
-        let allowed = path.ends_with("probe.rs");
+        let allowed = path.ends_with("action.rs") || path.ends_with("probe.rs");
         let starts = ["process::Command", "Command::new"]
             .iter()
             .any(|word| text.contains(word));
@@ -43,9 +43,9 @@ fn only_one_file_starts_a_program() {
 }
 
 #[test]
-fn no_file_names_a_command_that_locks_or_switches_off() {
+fn only_one_file_names_a_command_that_locks_or_switches_off() {
     for (path, text) in all("src") {
-        if path.ends_with("probe.rs") {
+        if path.ends_with("action.rs") || path.ends_with("probe.rs") {
             continue;
         }
         for word in [
@@ -65,7 +65,7 @@ fn no_file_names_a_command_that_locks_or_switches_off() {
 
 #[test]
 fn nothing_deletes_wipes_or_overwrites_except_what_this_program_made_itself() {
-    let allowed = ["known.rs"];
+    let allowed = ["known.rs", "files.rs", "settings.rs", "state.rs"];
     for (path, text) in all("src") {
         for word in [
             "remove_file",
@@ -88,7 +88,12 @@ fn nothing_deletes_wipes_or_overwrites_except_what_this_program_made_itself() {
 }
 
 #[test]
-fn the_tests_start_no_program_but_the_one_they_test() {
+fn the_tests_cannot_reach_the_real_action() {
+    let common =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cli/common.rs"))
+            .unwrap();
+    assert!(common.contains("TRIPPLUG_FORBID_SYSTEM_ACTIONS"));
+    assert!(common.contains("a test runs on only with a limit of time"));
     for (path, text) in all("tests") {
         if !path.ends_with("common.rs") && !path.ends_with("source.rs") {
             assert!(
@@ -97,7 +102,7 @@ fn the_tests_start_no_program_but_the_one_they_test() {
             );
             assert!(
                 !text.contains("BINARY"),
-                "{path} does not go through common.rs"
+                "{path} does not go through the guard of common.rs"
             );
         }
     }

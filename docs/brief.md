@@ -43,7 +43,8 @@ Rust: one binary for three systems, no runtime, and the notices of the system ar
 - `tripplug learn` takes them as the known ones, with their functions, and names what the old list had and the new one does not.
 - `tripplug watch` shows each change, with the time it was seen.
 - `tripplug test` shows what a guard would do for each change (`--unknown lock`, `--cord DEVICE lock`), with the same checks at the start, and does nothing.
-- The guard itself (`on`, `status`, the settings, the pause and the log) is the next version, and is built on this base.
+- `tripplug on` guards the computer with the same rules. Lock is the default. Off only when the settings allow it and the user confirmed it once, never within 300 s after the start or after waking up, 10 s before it happens, and it locks when off fails. `status` asks the system whether it runs and when it last read the list. `pause` stops it for a time. `allow-off` records the confirmation. A log is kept.
+- Locking and switching off are never really done by a test: the tests of the repository refuse the commands of the system, and the live script names a recorder.
 
 ## Rules of the base
 

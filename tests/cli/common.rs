@@ -8,8 +8,9 @@ pub(crate) const BINARY: &str = env!("CARGO_BIN_EXE_tripplug");
 
 /// A home for one test: the settings, the list of known devices and the state are in it.
 ///
-/// The program in this version has no code that locks or switches off, and
-/// `tests/cli/source.rs` fails when such code appears without these tests being changed.
+/// Every run says in its environment that the commands of the system that lock and switch
+/// off are refused, and refuses to run `on` without a limit of time. A test cannot lock or
+/// switch off the computer it runs on.
 pub(crate) struct Home(TempDir);
 
 pub(crate) struct Run {
@@ -34,6 +35,10 @@ impl Home {
         self.path("cfg/tripplug/known.json")
     }
 
+    pub(crate) fn state(&self, name: &str) -> PathBuf {
+        self.path("state/tripplug").join(name)
+    }
+
     /// Writes a list of known devices that only this test knows.
     pub(crate) fn write_known(&self, entries: &[&str]) {
         let path = self.known();
@@ -51,6 +56,12 @@ impl Home {
     }
 
     pub(crate) fn run(&self, arguments: &[&str]) -> Run {
+        assert!(
+            !(arguments.first() == Some(&"on")
+                && !arguments.contains(&"--for")
+                && !arguments.contains(&"--help")),
+            "a test runs on only with a limit of time"
+        );
         run(self.0.path(), arguments)
     }
 }
@@ -63,6 +74,7 @@ pub(crate) fn run(home: &Path, arguments: &[&str]) -> Run {
         .env("XDG_STATE_HOME", home.join("state"))
         .env("APPDATA", home.join("cfg"))
         .env("LOCALAPPDATA", home.join("state"))
+        .env("TRIPPLUG_FORBID_SYSTEM_ACTIONS", "1")
         .env("COLUMNS", "80")
         .current_dir(home)
         .output()

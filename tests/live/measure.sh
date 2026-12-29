@@ -18,7 +18,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-export HOME=$work XDG_CONFIG_HOME=$work
+export HOME=$work XDG_CONFIG_HOME=$work XDG_STATE_HOME=$work/state
 "$here/gadget.sh" create
 
 now_micros() { echo $(($(date +%s%N) / 1000)); }
@@ -185,4 +185,82 @@ for path, known in ((sys.argv[2], False), (sys.argv[3], True)):
     assert ours[0]["known"] is known, ours[0]
 print("hostile names: written out in text and in JSON, exact for a program, known after learn")
 PY
+"$here/gadget.sh" unplug
+
+# Phase 5: the guard, with a recorder in place of the last step. Locking and switching off
+# are never really done here: the settings name a program that writes down what it was asked.
+"$here/gadget.sh" remove
+"$here/gadget.sh" create
+cat > "$work/recorder.sh" << REC
+#!/bin/sh
+echo "\$1" >> "$work/actions.txt"
+REC
+chmod +x "$work/recorder.sh"
+printf '{"commands":{"lock":[["%s","lock"]],"off":[["%s","off"]]}}' "$work/recorder.sh" "$work/recorder.sh" > "$work/tripplug/settings.json"
+"$program" allow-off --yes 2> "$work/allow.txt" || { cat "$work/allow.txt"; exit 1; }
+"$here/gadget.sh" plug
+for _ in $(seq 1 400); do
+  listed=$("$program" list --json)
+  case $listed in *TRIPPLUGTEST1*) break ;; esac
+  sleep 0.05
+done
+"$program" learn --cord "$id" > "$work/learn5.txt" 2>&1 || { echo "learn --cord: $(cat "$work/learn5.txt")"; exit 1; }
+
+waitaction() {
+  local count=$1 limit=$((SECONDS + 15))
+  while [ "$(cat "$work/actions.txt" 2> /dev/null | grep -c .)" -lt "$count" ]; do
+    [ $SECONDS -lt $limit ] || { echo "no action $count" >&2; cat "$work/actions.txt" >&2; cat "$work/state/tripplug/tripplug.log" >&2; exit 1; }
+    sleep 0.05
+  done
+}
+waitgrep() {
+  local file=$1 pattern=$2 limit=$((SECONDS + 15))
+  until grep -q "$pattern" "$file" 2> /dev/null; do
+    [ $SECONDS -lt $limit ] || { echo "no line with $pattern in $file" >&2; cat "$file" >&2; exit 1; }
+    sleep 0.05
+  done
+}
+rm -f "$work/actions.txt"
+"$program" on --unknown lock --cord "$id" off --rescan 3600 > "$work/on.out" 2> "$work/on.err" &
+watcher=$!
+sleep 2
+test ! -e "$work/actions.txt" || { echo "it acted at the start"; exit 1; }
+"$program" status > "$work/status.txt" || { cat "$work/status.txt"; exit 1; }
+grep -q "^running" "$work/status.txt"
+"$here/gadget.sh" unplug
+waitaction 1
+test "$(head -n 1 "$work/actions.txt")" = lock
+waitgrep "$work/on.out" "instead of switching off"
+"$here/gadget.sh" plug
+sleep 2
+test "$(grep -c . "$work/actions.txt")" = 1
+"$program" pause 10m 2> /dev/null
+"$here/gadget.sh" unplug
+sleep 2
+test "$(grep -c . "$work/actions.txt")" = 1
+waitgrep "$work/on.out" "paused"
+"$program" pause --end 2> /dev/null
+kill -9 "$watcher"
+watcher=
+grep -q "started, pid" "$work/state/tripplug/tripplug.log"
+"$program" status > "$work/status.txt" && { echo "status says it runs, and it does not"; exit 1; }
+grep -q "^not running" "$work/status.txt"
+echo "on: the cord going locks (off is held back after the start), nothing at the start, a pause stops it, status tells the truth"
+
+# An unknown device while it guards.
+printf '{"version":1,"devices":[{"vendor":4660,"product":22136,"serial":"HOME-1","name":null,"classes":[3],"hub":false,"copies":1}]}' > "$work/tripplug/known.json"
+chmod 600 "$work/tripplug/known.json"
+"$here/gadget.sh" plug
+sleep 1
+rm -f "$work/actions.txt"
+"$here/gadget.sh" unplug
+"$program" on --unknown lock --rescan 3600 > "$work/on2.out" 2> "$work/on2.err" &
+watcher=$!
+sleep 2
+"$here/gadget.sh" plug
+waitaction 1
+test "$(head -n 1 "$work/actions.txt")" = lock
+kill -9 "$watcher"
+watcher=
+echo "on: an unknown device that is plugged in locks"
 "$here/gadget.sh" unplug

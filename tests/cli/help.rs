@@ -26,7 +26,7 @@ fn help_names_the_exit_codes_and_an_example() {
     ] {
         assert!(program.stdout.contains(text), "{text}: {}", program.stdout);
     }
-    for command in ["list", "learn", "watch", "test"] {
+    for command in ["list", "learn", "watch", "test", "on"] {
         let run = home.run(&[command, "--help"]);
         assert_eq!(run.code, Some(0), "{command}");
         assert!(run.stdout.contains("Example:"), "{command}: {}", run.stdout);
@@ -37,7 +37,7 @@ fn help_names_the_exit_codes_and_an_example() {
 #[test]
 fn help_text_does_not_run_over_the_width() {
     let home = Home::new();
-    for command in ["list", "learn", "watch", "test"] {
+    for command in ["list", "learn", "watch", "test", "on"] {
         let run = home.run(&[command, "--help"]);
         for line in run.stdout.lines() {
             assert!(line.chars().count() <= 80, "{command}: {line}");
@@ -46,14 +46,21 @@ fn help_text_does_not_run_over_the_width() {
 }
 
 #[test]
-fn the_test_command_says_it_does_nothing() {
-    let test = Home::new().run(&["test", "--help"]);
+fn the_test_command_says_it_does_nothing_and_on_says_what_the_default_is() {
+    let home = Home::new();
+    let test = home.run(&["test", "--help"]);
     assert!(
-        test.stdout
-            .contains("Nothing is\nlocked, switched off or changed."),
+        test.stdout.contains("Nothing is locked, switched off or"),
         "{}",
         test.stdout
     );
+    let on = home.run(&["on", "--help"]);
+    assert!(
+        on.stdout.contains("The default action is lock"),
+        "{}",
+        on.stdout
+    );
+    assert!(on.stdout.contains("300 s"), "{}", on.stdout);
 }
 
 #[test]
