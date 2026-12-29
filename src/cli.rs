@@ -54,7 +54,8 @@ Exit codes:
   0    done
   1    refused to start, or the devices cannot be read or watched, or a file
        of this program cannot be used, or the output was closed, or not running
-  2    wrong usage";
+  2    wrong usage
+  3    status: paused";
 
 const LIST_HELP: &str = "\
 A device is known when its vendor, product, serial number and functions are the
@@ -126,9 +127,9 @@ Example:
 
 const ON_HELP: &str = "\
 Guards the computer: when a device that is not known appears, or a cord goes, it
-locks the computer. Run it as a service of the system, so that it starts with the
-computer. It says at the start what it watches, what it does, and what is not
-safe on this machine.
+locks the computer. To start it when you sign in, use tripplug service install.
+It says at the start what it watches, what it does, and what is not safe on this
+machine.
 
 The default action is lock. Off switches the computer off, and only when
 allow-off was confirmed once. Off never happens within 300 s after the start of

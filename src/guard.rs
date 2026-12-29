@@ -622,6 +622,21 @@ mod tests {
     }
 
     #[test]
+    fn a_switch_off_that_waits_stays_when_the_lock_is_given_up() {
+        let mut guard = guard();
+        guard.trigger(Key::Cord(cord()), Reason::CordGone, Some(WAIT), T0);
+        for second in [0, 3, 6] {
+            guard.lock_result(false, T0 + Duration::from_secs(second));
+        }
+        assert!(guard.lock_unconfirmed());
+        assert_eq!(guard.off_due(), Some(T0 + WAIT));
+        assert_eq!(
+            guard.due(T0 + WAIT),
+            [Effect::CheckThenOff(Key::Cord(cord()))]
+        );
+    }
+
+    #[test]
     fn a_new_trigger_starts_the_count_of_tries_again() {
         let mut guard = guard();
         guard.trigger(stranger("a"), Reason::UnknownDevice, None, T0);
