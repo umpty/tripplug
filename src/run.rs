@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime};
 use crate::control::{CordState, Request, Response, Snapshot};
 use crate::device::{Role, is_controller_place};
 use crate::error::Error;
-use crate::guard::{Effect, Guard, Key};
+use crate::guard::{Effect, FAST_TRIES, Guard, Key};
 use crate::known::Known;
 use crate::monitor::{Clock, Event, Kind, Monitor, Reading, Source, Subject};
 use crate::policy::{Action, Plan, Reason, Rules, Safety, Verdict};
@@ -117,6 +117,10 @@ struct State {
     guard: Guard,
     pause: Option<Pause>,
     notes: Vec<String>,
+    /// The cords that went while it was paused.
+    left_in_pause: Vec<String>,
+    /// The waking up that was already dealt with.
+    woke_seen: Option<Duration>,
 }
 
 /// Shows the changes as they come, and with rules judges them. With an actor it does what
@@ -148,6 +152,8 @@ pub fn watch<S: Source, C: Clock>(
         ),
         pause: None,
         notes: Vec::new(),
+        left_in_pause: Vec::new(),
+        woke_seen: None,
     };
     for reading in start {
         if let Reading::Read(device) = reading {
@@ -166,6 +172,8 @@ pub fn watch<S: Source, C: Clock>(
             list = new;
         }
         end_a_pause_that_is_over(monitor, &mut state, &list, sink);
+        state.guard.set_blind(monitor.last_seen().1.is_some());
+        end_the_wait_after_a_jump(monitor, &mut state, sink);
         if actor.is_some() {
             let now = monitor.elapsed();
             for effect in state.guard.due(now) {
@@ -182,12 +190,12 @@ pub fn watch<S: Source, C: Clock>(
                 }
             }
         }
-        around.serve(&mut |request| answer(&request, monitor, &mut state, settings, &list));
-        let mut wait = ends
-            .map_or(SLICE, |ends| ends.saturating_sub(monitor.elapsed()))
-            .min(SLICE);
+        around.serve(&mut |request| answer(&request, monitor, &mut state, settings, &list, sink));
+        let mut wait = SLICE;
         if let Some(due) = state.guard.off_due() {
             wait = wait.min(due.saturating_sub(monitor.elapsed()));
+        } else if let Some(ends) = ends {
+            wait = wait.min(ends.saturating_sub(monitor.elapsed()));
         }
         let event = monitor.next(wait)?;
         if let Some(event) = event {
@@ -213,6 +221,23 @@ pub fn watch<S: Source, C: Clock>(
     }
 }
 
+/// After waking up, or any jump of the clock, a wait for switching off is over: it stays
+/// locked and does not switch off.
+fn end_the_wait_after_a_jump<S: Source, C: Clock>(
+    monitor: &Monitor<S, C>,
+    state: &mut State,
+    sink: &mut dyn Sink,
+) {
+    let woke = monitor.last_wake();
+    if woke == state.woke_seen {
+        return;
+    }
+    state.woke_seen = woke;
+    if state.guard.cancel_offs() {
+        sink.line("the computer woke up or the clock jumped: not switching off. It stays locked");
+    }
+}
+
 fn seconds_text(at: SystemTime) -> String {
     crate::report::time(at)
 }
@@ -224,6 +249,7 @@ fn answer<S: Source, C: Clock>(
     state: &mut State,
     settings: &Settings<'_>,
     list: &Known,
+    sink: &mut dyn Sink,
 ) -> Response {
     match request {
         Request::Status => {
@@ -254,6 +280,18 @@ fn answer<S: Source, C: Clock>(
                     .guard
                     .off_due()
                     .map(|due| due.saturating_sub(now).as_secs()),
+                off_held_back_seconds: settings
+                    .rules
+                    .is_some_and(Rules::wants_off)
+                    .then(|| {
+                        let since_wake = monitor.last_wake().map(|woke| now.saturating_sub(woke));
+                        let left = |since: Duration| settings.safety.holdoff.saturating_sub(since);
+                        left(now)
+                            .max(since_wake.map_or(Duration::ZERO, left))
+                            .as_secs()
+                    })
+                    .filter(|seconds| *seconds > 0),
+                lock_unconfirmed: state.guard.lock_unconfirmed(),
                 notes: state.notes.clone(),
             }))
         }
@@ -264,12 +302,13 @@ fn answer<S: Source, C: Clock>(
                 awake_end: monitor.elapsed() + length,
                 wall_end,
             });
-            state.guard.pause(true);
+            state.guard.pause(true, monitor.elapsed());
             Response::Done(format!("paused until {}", seconds_text(wall_end)))
         }
         Request::EndPause => {
-            state.pause = None;
-            state.guard.pause(false);
+            if state.pause.is_some() {
+                finish_the_pause(monitor, state, list, sink);
+            }
             Response::Done("the pause is over".into())
         }
         Request::Reload => Response::Done("it reads the list and the settings again".into()),
@@ -285,25 +324,39 @@ fn end_a_pause_that_is_over<S: Source, C: Clock>(
     let over = state.pause.as_ref().is_some_and(|pause| {
         monitor.elapsed() >= pause.awake_end || monitor.wall() >= pause.wall_end
     });
-    if !over {
-        return;
+    if over {
+        finish_the_pause(monitor, state, list, sink);
     }
+}
+
+/// The pause is over, by the time or by hand: what came during it and stays is named, and
+/// not acted on.
+fn finish_the_pause<S: Source, C: Clock>(
+    monitor: &Monitor<S, C>,
+    state: &mut State,
+    list: &Known,
+    sink: &mut dyn Sink,
+) {
     state.pause = None;
-    state.guard.pause(false);
+    state.guard.pause(false, monitor.elapsed());
     let new: Vec<String> = monitor
         .present_devices()
         .iter()
         .filter(|device| device.role == Role::Device && !list.knows(device))
         .map(|device| device.identity.to_string())
         .collect();
-    state.notes = if new.is_empty() {
-        Vec::new()
-    } else {
-        vec![format!(
+    state.notes = Vec::new();
+    if !new.is_empty() {
+        state.notes.push(format!(
             "here after the last pause and not acted on: {}",
             new.join(", ")
-        )]
-    };
+        ));
+    }
+    for cord in std::mem::take(&mut state.left_in_pause) {
+        state.notes.push(format!(
+            "the cord {cord} went during the pause and is not guarded until it is back"
+        ));
+    }
     sink.line("the pause is over");
     for note in &state.notes {
         sink.line(note);
@@ -450,6 +503,12 @@ fn resolve_what_is_over(event: &Event, state: &mut State, sink: &mut dyn Sink) {
         }
         (Kind::Unplugged, Subject::Device(device)) => {
             state.guard.resolve(&Key::Place(device.slot.clone()));
+            if state.guard.is_cord(&device.identity) {
+                state.guard.cord_left(&device.identity);
+                if state.guard.is_paused() {
+                    state.left_in_pause.push(device.identity.to_string());
+                }
+            }
         }
         (Kind::UnreadableGone | Kind::PluggedGone, Subject::Unread(unreadable)) => {
             state.guard.resolve(&Key::Place(unreadable.slot.clone()));
@@ -495,6 +554,11 @@ fn lock(
         Err(error) => {
             guard.lock_result(false, now);
             sink.line(&format!("locking failed: {error}. It tries again"));
+            if guard.tries() == FAST_TRIES {
+                sink.line(&format!(
+                    "the system does not confirm the lock after {FAST_TRIES} tries. It tries once a minute now"
+                ));
+            }
         }
     }
 }
@@ -1172,7 +1236,10 @@ pub(crate) mod tests {
             .iter()
             .map(|snapshot| snapshot.phase.as_str())
             .collect();
-        assert_eq!(phases, ["guarding", "guarding", "paused", "guarding"]);
+        assert_eq!(
+            phases,
+            ["guarding", "not guarding", "not guarding", "not guarding"]
+        );
         assert!(snapshots[0].cords[0].armed);
         assert!(
             !snapshots[1].cords[0].armed,
@@ -1207,6 +1274,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_pause_ended_by_hand_names_what_came_during_it_too() {
+        let mut case = Case::new(vec![read("k", "1:2#mine")], rules(Some(Action::Lock), &[]));
+        case.around
+            .requests
+            .push((Duration::from_secs(1), Request::Pause(3600)));
+        case.around
+            .requests
+            .push((Duration::from_secs(60), Request::EndPause));
+        stranger_at(&mut case, 30);
+        case.seconds = 100;
+        let (result, lines) = case.run();
+        assert_eq!(result.unwrap().done, [], "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("here after the last pause and not acted on")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
     fn a_pause_ends_when_the_clock_says_so_even_when_the_time_awake_does_not() {
         let mut case = Case::new(vec![read("k", "1:2#mine")], rules(Some(Action::Lock), &[]));
         case.around
@@ -1234,6 +1322,201 @@ pub(crate) mod tests {
         case.seconds = 3800;
         let (result, lines) = case.run();
         assert_eq!(result.unwrap().done, [Action::Lock], "{lines:?}");
+    }
+
+    fn status_at(case: &mut Case, second: u64) {
+        case.around
+            .requests
+            .push((Duration::from_secs(second), Request::Status));
+    }
+
+    fn snapshots(answers: &Rc<RefCell<Vec<Response>>>) -> Vec<Snapshot> {
+        answers
+            .borrow()
+            .iter()
+            .filter_map(|answer| match answer {
+                Response::Status(snapshot) => Some((**snapshot).clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn cord_goes_at(case: &mut Case, second: u64) {
+        case.script
+            .timeline
+            .push((Duration::from_secs(second), Ok(vec![])));
+        case.script
+            .notices
+            .push_back((Duration::from_secs(second), removed()));
+    }
+
+    #[test]
+    fn the_end_of_the_time_given_does_not_cut_off_a_switch_off_that_waits() {
+        let mut case = Case::new(
+            vec![read("c", "5:6#cord")],
+            rules(None, &[("5:6#cord", Action::Off)]),
+        );
+        cord_goes_at(&mut case, 350);
+        case.seconds = 355;
+        let (result, _) = case.run();
+        assert_eq!(result.unwrap().done, [Action::Lock, Action::Off]);
+    }
+
+    #[test]
+    fn a_look_that_fails_just_before_switching_off_is_tried_again_until_it_works() {
+        let mut case = Case::new(
+            vec![read("c", "5:6#cord")],
+            rules(None, &[("5:6#cord", Action::Off)]),
+        );
+        cord_goes_at(&mut case, 350);
+        case.script
+            .timeline
+            .push((Duration::from_secs(359), Err("busy".into())));
+        case.script
+            .timeline
+            .push((Duration::from_secs(365), Ok(vec![])));
+        let (result, lines) = case.run();
+        assert_eq!(
+            result.unwrap().done,
+            [Action::Lock, Action::Off],
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|line| line.contains("It tries again")));
+    }
+
+    #[test]
+    fn status_gives_the_time_of_the_last_look_that_worked_and_says_when_no_look_works() {
+        let mut case = Case::new(vec![read("k", "1:2#mine")], rules(Some(Action::Lock), &[]));
+        let first = case.clock.wall();
+        case.script
+            .timeline
+            .push((Duration::from_secs(25), Err("gone".into())));
+        status_at(&mut case, 15);
+        status_at(&mut case, 60);
+        let answers = Rc::clone(&case.around.answers);
+        case.seconds = 100;
+        let (result, _) = case.run();
+        result.unwrap();
+        let both = snapshots(&answers);
+        assert_eq!(both[0].phase, "guarding");
+        assert_eq!(both[0].blind_seconds, None);
+        assert_eq!(both[1].seen, seconds_text(first + Duration::from_secs(20)));
+        assert!(both[1].blind_seconds.unwrap() >= 30, "{:?}", both[1]);
+        assert_eq!(both[1].phase, "not guarding");
+    }
+
+    #[test]
+    fn a_cord_that_goes_during_a_pause_is_not_armed_and_the_end_of_the_pause_says_so() {
+        let mut case = Case::new(
+            vec![read("c", "5:6#cord"), read("k", "1:2#mine")],
+            rules(Some(Action::Lock), &[("5:6#cord", Action::Lock)]),
+        );
+        let mut gone = case.start.clone();
+        gone.retain(|reading| reading.slot() != "c");
+        case.script
+            .timeline
+            .push((Duration::from_secs(30), Ok(gone)));
+        case.script
+            .notices
+            .push_back((Duration::from_secs(30), removed()));
+        case.around
+            .requests
+            .push((Duration::from_secs(10), Request::Pause(40)));
+        status_at(&mut case, 35);
+        status_at(&mut case, 60);
+        let answers = Rc::clone(&case.around.answers);
+        let (result, lines) = case.run();
+        assert_eq!(result.unwrap().done, [], "{lines:?}");
+        let both = snapshots(&answers);
+        assert_eq!(both[0].phase, "not guarding", "during the pause");
+        assert_eq!(both[1].phase, "not guarding", "after it");
+        assert!(!both[1].cords[0].armed);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("went during the pause")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_lock_that_is_not_confirmed_is_tried_three_times_then_once_a_minute_and_said() {
+        let mut case = Case::new(vec![read("k", "1:2#mine")], rules(Some(Action::Lock), &[]));
+        case.fail = vec![Action::Lock];
+        stranger_at(&mut case, 20);
+        status_at(&mut case, 22);
+        status_at(&mut case, 30);
+        case.seconds = 150;
+        let answers = Rc::clone(&case.around.answers);
+        let (result, lines) = case.run();
+        assert_eq!(result.unwrap().done.len(), 3 + 2, "{lines:?}");
+        let both = snapshots(&answers);
+        assert!(!both[0].lock_unconfirmed);
+        assert!(both[1].lock_unconfirmed);
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("does not confirm the lock"))
+                .count(),
+            1,
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_lock_that_did_not_work_is_tried_at_once_when_the_pause_is_over() {
+        let mut case = Case::new(vec![read("k", "1:2#mine")], rules(Some(Action::Lock), &[]));
+        case.fail = vec![Action::Lock];
+        stranger_at(&mut case, 20);
+        case.around
+            .requests
+            .push((Duration::from_secs(27), Request::Pause(3)));
+        case.seconds = 40;
+        let (result, lines) = case.run();
+        assert_eq!(result.unwrap().done.len(), 4, "{lines:?}");
+    }
+
+    #[test]
+    fn waking_up_or_a_jump_of_the_clock_ends_the_wait_for_switching_off_and_it_stays_locked() {
+        for jump in [true, false] {
+            let mut case = Case::new(
+                vec![read("c", "5:6#cord")],
+                rules(None, &[("5:6#cord", Action::Off)]),
+            );
+            cord_goes_at(&mut case, 350);
+            if jump {
+                case.script
+                    .sleeps
+                    .push_back((Duration::from_secs(353), Duration::from_secs(3600)));
+            } else {
+                case.script
+                    .set_backs
+                    .push_back((Duration::from_secs(353), Duration::from_secs(3600)));
+            }
+            let (result, lines) = case.run();
+            assert_eq!(result.unwrap().done, [Action::Lock], "{jump} {lines:?}");
+            assert!(
+                lines.iter().any(|line| line.contains("stays locked")),
+                "{lines:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn status_says_for_how_long_switching_off_is_held_back() {
+        let mut case = Case::new(
+            vec![read("c", "5:6#cord")],
+            rules(None, &[("5:6#cord", Action::Off)]),
+        );
+        status_at(&mut case, 10);
+        status_at(&mut case, 400);
+        case.seconds = 410;
+        let answers = Rc::clone(&case.around.answers);
+        let (result, _) = case.run();
+        result.unwrap();
+        let both = snapshots(&answers);
+        assert_eq!(both[0].off_held_back_seconds, Some(290));
+        assert_eq!(both[1].off_held_back_seconds, None);
     }
 
     #[test]
@@ -1306,7 +1589,7 @@ pub(crate) mod tests {
         let (result, lines) = case.run();
         let done = result.unwrap().done;
         assert!(
-            done.len() >= 5 && done.iter().all(|action| *action == Action::Lock),
+            done.len() == 3 && done.iter().all(|action| *action == Action::Lock),
             "{done:?}"
         );
         assert!(

@@ -60,19 +60,21 @@ The guard is in one of four phases. `src/guard.rs` holds the table, and its test
 
 | Phase | Means | Goes to | When |
 |---|---|---|---|
-| not guarding | Nothing can fire: no unknown rule, and no cord that is armed | guarding | A cord is seen plugged in (armed) |
+| not guarding | Something asked for is not true: no rule can fire, a cord is away (also in a pause), or no device can be read | guarding | The cord is seen plugged in again, or a look works again |
 | guarding | Watching, nothing called for an action | triggered | A rule fires: it locks at once, and a switch off waits for its time |
 | guarding | | paused | `pause` |
 | triggered | A reason is open: the lock is not confirmed yet, or a switch off waits | triggered | Another reason: it locks again at once. A reason that is over takes away only itself |
-| triggered | | triggered | A lock that failed is tried again every 2 s, for ever |
+| triggered | | triggered | A lock that failed is tried three times, 3 s apart, then once a minute, for ever; after the third the log and `status` say that the system does not confirm it |
 | triggered | | guarding | The lock is confirmed and no switch off waits (or the cord is back, or a stranger is gone, or the switch off was decided against) |
+| triggered | | not guarding | The lock is confirmed and a cord is still away, or no device can be read |
 | triggered | | paused | `pause`: what waits is cancelled, the trigger is not forgotten |
-| paused | Nothing is done, nothing new is remembered | guarding or triggered | The pause ends, by the time awake or by the clock, whichever is first |
+| paused | Nothing is done, nothing new is remembered; a cord that goes is not armed any more | guarding, triggered or not guarding | The pause ends, by the time awake or by the clock, whichever is first; a lock that was not done is done at once, and a cord that went is named |
+| any | A switch off waits | any, locked | The computer wakes up or the clock jumps: the wait is over, it stays locked and does not switch off |
 
 - **Locks come first.** Every trigger locks at once. Switching off is a second step, after the wait, and happens only when: the settings allow it now (read again), it is not within 300 s after the start or after waking up (decided when it fires), the cord is plugged in nowhere (every place is looked at once more), and nothing paused it.
 - **Gone is two looks.** A device is gone when two looks 250 ms apart both miss it and the same device, by all it states, is not in another place. A look that fails is named and tried again; a device that cannot be read stays present.
 - **A device is known by all it stored**: vendor, product, serial number and functions. One seen for too short a time to read is unknown, named, and never calls for anything by itself. A controller is known by its name, a hub by what the system runs its driver of hubs on, and neither calls for anything.
-- **What answers is the truth.** `status` and `pause` ask the running `on` and nothing else. No answer is `not guarding`.
+- **What answers is the truth.** `status` and `pause` ask the running `on` and nothing else. No answer is `not guarding`, and so is a cord that is not there and a list of devices that cannot be read.
 - **The service is the user's.** It runs as the user who is signed in, so that it can lock that session and be reached. Whoever is signed in as that user can stop it.
 
 ## Non goals

@@ -24,7 +24,15 @@ pub(crate) const ENTRY: &str = r#"{"vendor":4660,"product":22136,"serial":"HOME-
 
 impl Home {
     pub(crate) fn new() -> Self {
-        Self(TempDir::new().unwrap())
+        let home = Self(TempDir::new().unwrap());
+        fs::create_dir(home.usb()).unwrap();
+        home
+    }
+
+    /// Where the devices are on Linux in a test: a tree of this test, not the one of the
+    /// computer. Programs of other systems do not look at it.
+    pub(crate) fn usb(&self) -> PathBuf {
+        self.0.path().join("usb")
     }
 
     pub(crate) fn path(&self, name: &str) -> PathBuf {
@@ -79,6 +87,43 @@ impl Home {
         panic!("on did not say where it can be reached");
     }
 
+    /// Starts any command in the background, with the same guards, and does not wait.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn spawn(&self, arguments: &[&str]) -> std::process::Child {
+        assert!(
+            arguments.contains(&"--for"),
+            "a test runs on only with a limit of time"
+        );
+        command(self.0.path(), arguments)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    /// See `run_unguarded`: only for an `on` that has nothing to act on.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn run_unguarded(&self, arguments: &[&str]) -> Run {
+        assert!(
+            arguments.contains(&"--for"),
+            "a test runs on only with a limit of time"
+        );
+        run_unguarded(self.0.path(), arguments)
+    }
+
+    /// Runs with the system saying that no password is asked at once after locking.
+    pub(crate) fn run_when_the_lock_opens_at_once(&self, arguments: &[&str]) -> Run {
+        let output = command(self.0.path(), arguments)
+            .env("TRIPPLUG_ASSUME_PASSWORD_ASKED", "no")
+            .output()
+            .unwrap();
+        Run {
+            code: output.status.code(),
+            stdout: String::from_utf8(output.stdout).unwrap(),
+            stderr: String::from_utf8(output.stderr).unwrap(),
+        }
+    }
+
     pub(crate) fn run(&self, arguments: &[&str]) -> Run {
         assert!(
             !(arguments.first() == Some(&"on")
@@ -100,9 +145,25 @@ fn command(home: &Path, arguments: &[&str]) -> Command {
         .env("APPDATA", home.join("cfg"))
         .env("LOCALAPPDATA", home.join("state"))
         .env("TRIPPLUG_FORBID_SYSTEM_ACTIONS", "1")
+        .env("TRIPPLUG_USB_ROOT", home.join("usb"))
+        .env("TRIPPLUG_ASSUME_PASSWORD_ASKED", "yes")
         .env("COLUMNS", "80")
         .current_dir(home);
     command
+}
+
+#[cfg(target_os = "linux")]
+/// Like `run`, without the refusal of the commands of the system. Only for a run that can
+/// call for no action: no device comes or goes in the tree of the test.
+pub(crate) fn run_unguarded(home: &Path, arguments: &[&str]) -> Run {
+    let mut command = command(home, arguments);
+    command.env_remove("TRIPPLUG_FORBID_SYSTEM_ACTIONS");
+    let output = command.output().unwrap();
+    Run {
+        code: output.status.code(),
+        stdout: String::from_utf8(output.stdout).unwrap(),
+        stderr: String::from_utf8(output.stderr).unwrap(),
+    }
 }
 
 pub(crate) fn run(home: &Path, arguments: &[&str]) -> Run {

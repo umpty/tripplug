@@ -58,12 +58,7 @@ pub fn unsafe_things() -> Vec<String> {
             found.push(NO_ENCRYPTION.to_string());
         }
         let states = std::fs::read_to_string("/sys/power/mem_sleep").unwrap_or_default();
-        if !states.is_empty() {
-            found.push(format!(
-                "sleep is available ({}), and it keeps the key of the disk in memory",
-                states.trim()
-            ));
-        }
+        found.extend(sleep_note(&states));
     }
     #[cfg(target_os = "macos")]
     {
@@ -85,9 +80,7 @@ pub fn unsafe_things() -> Vec<String> {
                     String::from_utf8_lossy(&output.stdout),
                     String::from_utf8_lossy(&output.stderr)
                 );
-                if parse_screenlock(&text) != Some(true) {
-                    found.push("the password is not asked at once after the screen is locked, so a lock is opened again without it: set it in System Settings, Lock Screen, Require password after screen saver begins or display is turned off".to_string());
-                }
+                found.extend(password_note(&text));
             }
             Err(_) => found.push(
                 "whether a password is asked at once after a lock could not be found out"
@@ -117,6 +110,58 @@ const NO_ENCRYPTION: &str =
 /// Whether any block device is an encrypted one, by the ids that device-mapper gives.
 pub fn linux_encrypted(uuids: &[String]) -> bool {
     uuids.iter().any(|uuid| uuid.trim().starts_with("CRYPT-"))
+}
+
+/// The place of the setting on macOS, as it is named in the program.
+pub const SCREENLOCK_PLACE: &str = "System Settings > Lock Screen > Require password after screen saver begins or display is turned off: set it to Immediately";
+
+/// What to say when the password is not asked at once, from the answer of `sysadminctl`.
+pub fn password_note(output: &str) -> Option<String> {
+    (parse_screenlock(output) != Some(true)).then(|| {
+        format!(
+            "the password is not asked at once after the screen is locked, so a lock is opened again without it: set it in {SCREENLOCK_PLACE}"
+        )
+    })
+}
+
+/// Whether the password is asked at once after locking, asked of the system. `None` where
+/// this is not asked (not macOS) or the system does not say.
+pub fn password_asked() -> Option<bool> {
+    #[cfg(debug_assertions)]
+    if let Some(said) = std::env::var_os("TRIPPLUG_ASSUME_PASSWORD_ASKED") {
+        return match said.to_str() {
+            Some("yes") => Some(true),
+            Some("no") => Some(false),
+            _ => None,
+        };
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let output = Command::new("/usr/sbin/sysadminctl")
+            .args(["-screenLock", "status"])
+            .output()
+            .ok()?;
+        parse_screenlock(&format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// What to say about sleep on Linux, from `/sys/power/mem_sleep`.
+#[cfg(any(target_os = "linux", test))]
+pub fn sleep_note(states: &str) -> Option<String> {
+    (!states.is_empty()).then(|| {
+        format!(
+            "sleep is available ({}), and it keeps the key of the disk in memory",
+            states.trim()
+        )
+    })
 }
 
 /// Whether the password is asked at once after a lock, in the output of
@@ -184,6 +229,20 @@ mod tests {
         assert_eq!(parse_screenlock("screenLock is off"), Some(false));
         assert_eq!(parse_screenlock("something else"), None);
         assert_eq!(parse_screenlock(""), None);
+    }
+
+    #[test]
+    fn says_what_sleep_keeps_and_where_the_password_setting_is() {
+        assert_eq!(
+            sleep_note("s2idle [deep]\n").unwrap(),
+            "sleep is available (s2idle [deep]), and it keeps the key of the disk in memory"
+        );
+        assert_eq!(sleep_note(""), None);
+        let note = password_note("screenLock is off").unwrap();
+        assert!(note.contains(SCREENLOCK_PLACE) && note.contains("opened again"));
+        assert!(password_note("screenLock delay is 300 seconds").is_some());
+        assert!(password_note("something else").is_some());
+        assert_eq!(password_note("screenLock delay is immediate"), None);
     }
 
     #[test]

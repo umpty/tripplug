@@ -55,6 +55,10 @@ pub struct Snapshot {
     pub known_entries: usize,
     /// Seconds until a switch off that waits, if one does.
     pub off_in_seconds: Option<u64>,
+    /// Switching off is held back for this many more seconds, after the start or waking up.
+    pub off_held_back_seconds: Option<u64>,
+    /// The lock was tried and the system does not confirm it.
+    pub lock_unconfirmed: bool,
     pub notes: Vec<String>,
 }
 

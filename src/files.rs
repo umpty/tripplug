@@ -2,7 +2,7 @@
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Writes `bytes` to a new file next to `path` and renames it into place.
 pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -76,6 +76,35 @@ pub fn append_private(path: &Path) -> io::Result<File> {
     fs::OpenOptions::new().append(true).create(true).open(path)
 }
 
+/// Removes what the service leaves: the small file for `status` always, the rest only with
+/// `all`. Says what stays.
+pub fn clear_state(files: &[PathBuf], control: &Path, all: bool) -> Result<Vec<String>, String> {
+    let mut lines = Vec::new();
+    let take = |file: &Path| match fs::remove_file(file) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("{}: {error}", file.display())),
+    };
+    if take(control)? {
+        lines.push(format!("removed {}", control.display()));
+    }
+    let mut stays = false;
+    for file in files.iter().filter(|file| file.exists()) {
+        if all {
+            if take(file)? {
+                lines.push(format!("removed {}", file.display()));
+            }
+        } else {
+            stays = true;
+            lines.push(format!("stays: {}", file.display()));
+        }
+    }
+    if stays {
+        lines.push("tripplug service remove --all removes these too".into());
+    }
+    Ok(lines)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,5 +166,41 @@ mod tests {
                 0o600
             );
         }
+    }
+
+    #[test]
+    fn removing_names_what_stays_and_removes_it_only_with_all_and_the_control_file_always() {
+        let directory = tempfile::tempdir().unwrap();
+        let files: Vec<PathBuf> = ["known.json", "settings.json", "tripplug.log"]
+            .iter()
+            .map(|name| directory.path().join(name))
+            .collect();
+        let control = directory.path().join("control.json");
+        for file in files.iter().chain([&control]) {
+            fs::write(file, "x").unwrap();
+        }
+        let lines = clear_state(&files, &control, false).unwrap();
+        assert!(!control.exists(), "the small file always goes");
+        assert!(files.iter().all(|file| file.exists()));
+        for file in &files {
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.starts_with("stays")
+                        && line.contains(&file.display().to_string())),
+                "{lines:?}"
+            );
+        }
+        assert!(lines.iter().any(|line| line.contains("--all")));
+        let lines = clear_state(&files, &control, true).unwrap();
+        assert!(files.iter().all(|file| !file.exists()));
+        assert!(
+            lines.iter().all(|line| !line.starts_with("stays")),
+            "{lines:?}"
+        );
+        assert_eq!(
+            clear_state(&files, &control, true).unwrap(),
+            Vec::<String>::new()
+        );
     }
 }

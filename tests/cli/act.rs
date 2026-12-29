@@ -324,6 +324,20 @@ fn the_service_is_planned_and_refused_like_on() {
     assert_eq!(remove.code, Some(0), "{}", remove.stderr);
     assert!(remove.stdout.contains("would run"), "{}", remove.stdout);
     assert!(
+        remove.stdout.contains("stays:") && remove.stdout.contains("known.json"),
+        "{}",
+        remove.stdout
+    );
+    assert!(remove.stdout.contains("control.json"), "{}", remove.stdout);
+    let all = home.run(&["service", "remove", "--dry-run", "--all"]);
+    assert!(
+        all.stdout.contains("would remove") && all.stdout.contains("known.json"),
+        "{}",
+        all.stdout
+    );
+    assert!(!all.stdout.contains("stays:"), "{}", all.stdout);
+    assert!(home.known().exists(), "a dry run removes nothing");
+    assert!(
         !home.path("cfg/systemd").exists() && !home.path("Library").exists(),
         "a dry run writes nothing"
     );
@@ -355,4 +369,44 @@ fn a_cord_that_is_not_plugged_in_is_waited_for_by_a_service_and_refused_by_on() 
         "{}",
         service.stderr
     );
+}
+
+#[test]
+fn nothing_acts_when_the_lock_opens_at_once_unless_it_is_accepted() {
+    let home = Home::new();
+    home.write_known(&[ENTRY]);
+    for arguments in [
+        vec!["on", "--unknown", "lock", "--for", "1"],
+        vec!["service", "install", "--unknown", "lock", "--dry-run"],
+    ] {
+        let run = home.run_when_the_lock_opens_at_once(&arguments);
+        assert_eq!(run.code, Some(1));
+        assert!(run.stderr.contains("Lock Screen"));
+        assert!(
+            run.stderr
+                .contains("Require password after screen saver begins")
+        );
+        assert!(run.stderr.contains("--accept-no-password"));
+    }
+    let accepted = home.run_when_the_lock_opens_at_once(&[
+        "on",
+        "--unknown",
+        "lock",
+        "--for",
+        "1",
+        "--accept-no-password",
+    ]);
+    assert_eq!(accepted.code, Some(0));
+    let plan = home.run_when_the_lock_opens_at_once(&[
+        "service",
+        "install",
+        "--unknown",
+        "lock",
+        "--accept-no-password",
+        "--dry-run",
+    ]);
+    assert_eq!(plan.code, Some(0));
+    assert!(plan.stdout.contains("--accept-no-password"));
+    let test = home.run_when_the_lock_opens_at_once(&["test", "--unknown", "lock", "--for", "1"]);
+    assert_eq!(test.code, Some(0), "test never refuses for this");
 }

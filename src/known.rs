@@ -575,6 +575,13 @@ mod tests {
                     .to_string()
                     .contains("others can write")
             );
+            for mode in [0o620, 0o660, 0o664, 0o602] {
+                fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+                assert!(
+                    Known::load_to_act(&path).is_err(),
+                    "{mode:o} is writable by the group or by others"
+                );
+            }
             fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
             assert!(Known::load_to_act(&path).is_ok());
         }

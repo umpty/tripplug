@@ -306,9 +306,11 @@ impl<S: Source, C: Clock> Monitor<S, C> {
 
     fn notice_a_sleep(&mut self, now: Duration) {
         let wall = self.clock.wall();
-        if let Ok(passed) = wall.duration_since(self.last_wall)
-            && passed > now.saturating_sub(self.last_elapsed) + JUMP
-        {
+        let jumped = match wall.duration_since(self.last_wall) {
+            Ok(passed) => passed > now.saturating_sub(self.last_elapsed) + JUMP,
+            Err(back) => back.duration() > JUMP,
+        };
+        if jumped {
             self.due = now;
             self.woke = Some(now);
             self.via_notice = true;
@@ -743,6 +745,26 @@ mod tests {
             .map(|event| (event.1, event.2.clone()))
             .collect();
         assert_eq!(kinds, [(Kind::Plugged, "b".to_string())]);
+    }
+
+    #[test]
+    fn a_half_reading_between_two_looks_forgets_that_a_place_changed() {
+        let clock = FakeClock::new();
+        let mut source = Script::new(&clock, vec![read("a", "1:2#k")]);
+        let secs = Duration::from_secs;
+        source.timeline = vec![
+            (secs(0), Ok(vec![read("a", "1:2#k")])),
+            (secs(5), Ok(vec![read("a", "1:2#x")])),
+            (at(10_100), Ok(vec![unread("a")])),
+            (secs(15), Ok(vec![read("a", "1:2#x")])),
+        ];
+        let (seen, _) = run(&clock, source, 60);
+        let times: Vec<Duration> = seen.iter().map(|event| event.0).collect();
+        assert_eq!(
+            times,
+            [secs(20) + CONFIRM * 2, secs(20) + CONFIRM * 2],
+            "{seen:?}"
+        );
     }
 
     #[test]

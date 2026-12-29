@@ -42,6 +42,9 @@ impl Manager {
 pub struct Plan {
     pub file: Option<PathBuf>,
     pub content: String,
+    /// Run first, and it does not matter when they fail: they clear what an earlier install
+    /// left.
+    pub before: Vec<Vec<String>>,
     pub commands: Vec<Vec<String>>,
 }
 
@@ -139,15 +142,22 @@ pub fn install_plan(
         Manager::Systemd => Plan {
             file,
             content: unit_text(exe, arguments),
+            before: vec![],
             commands: vec![
                 words(&["systemctl", "--user", "daemon-reload"]),
-                words(&["systemctl", "--user", "enable", "--now", "tripplug.service"]),
+                words(&["systemctl", "--user", "enable", "tripplug.service"]),
+                words(&["systemctl", "--user", "restart", "tripplug.service"]),
             ],
         },
         Manager::Launchd => {
             let plist = file.clone().unwrap_or_default();
             Plan {
                 content: plist_text(exe, arguments),
+                before: vec![vec![
+                    "launchctl".into(),
+                    "bootout".into(),
+                    format!("gui/{uid}/{LABEL}"),
+                ]],
                 commands: vec![vec![
                     "launchctl".into(),
                     "bootstrap".into(),
@@ -160,6 +170,7 @@ pub fn install_plan(
         Manager::Tasks => Plan {
             file: None,
             content: String::new(),
+            before: vec![],
             commands: vec![vec![
                 "schtasks".into(),
                 "/Create".into(),
@@ -195,13 +206,17 @@ pub fn remove_plan(manager: Manager, base: &Path, uid: u32) -> Plan {
     Plan {
         file,
         content: String::new(),
+        before: vec![],
         commands,
     }
 }
 
 /// Writes the file and runs the commands. Returns what was done, line by line.
-pub fn install(plan: &Plan, manager: Manager) -> Result<Vec<String>, String> {
+pub fn install(plan: &Plan) -> Result<Vec<String>, String> {
     let mut done = Vec::new();
+    for command in &plan.before {
+        let _ = run(command, LIMIT);
+    }
     if let Some(file) = &plan.file {
         crate::files::write_private(file, plan.content.as_bytes())
             .map_err(|error| format!("{}: {error}", file.display()))?;
@@ -210,9 +225,6 @@ pub fn install(plan: &Plan, manager: Manager) -> Result<Vec<String>, String> {
     for command in &plan.commands {
         run(command, LIMIT).map_err(|error| format!("{}: {error}", command.join(" ")))?;
         done.push(format!("ran {}", command.join(" ")));
-    }
-    if manager == Manager::Systemd {
-        done.push("it starts when you sign in, and now".into());
     }
     Ok(done)
 }
@@ -354,7 +366,11 @@ mod tests {
         );
         assert_eq!(
             install.commands[1],
-            ["systemctl", "--user", "enable", "--now", "tripplug.service"]
+            ["systemctl", "--user", "enable", "tripplug.service"]
+        );
+        assert_eq!(
+            install.commands[2],
+            ["systemctl", "--user", "restart", "tripplug.service"]
         );
         let remove = remove_plan(Manager::Systemd, base, 1000);
         assert_eq!(
@@ -396,10 +412,11 @@ mod tests {
         let plan = Plan {
             file: Some(file.clone()),
             content: "x".into(),
+            before: vec![words(&["/bin/sh", "-c", "exit 7"])],
             commands: vec![words(&["/bin/sh", "-c", "exit 0"])],
         };
-        let done = install(&plan, Manager::Tasks).unwrap();
-        assert_eq!(done.len(), 2);
+        let done = install(&plan).unwrap();
+        assert_eq!(done.len(), 2, "what runs first may fail: {done:?}");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "x");
         let gone = remove(&Plan {
             commands: vec![words(&["/bin/sh", "-c", "exit 1"])],
@@ -417,11 +434,38 @@ mod tests {
             commands: vec![words(&["/bin/sh", "-c", "exit 1"])],
             ..plan
         };
-        assert!(
-            install(&failing, Manager::Tasks)
-                .unwrap_err()
-                .contains("exit")
+        assert!(install(&failing).unwrap_err().contains("exit"));
+    }
+
+    #[test]
+    fn installing_again_starts_the_service_again_with_the_new_file() {
+        let base = Path::new("/home/a/.config");
+        let systemd = install_plan(Manager::Systemd, base, &exe(), &arguments(), 501);
+        let commands: Vec<String> = systemd.commands.iter().map(|c| c.join(" ")).collect();
+        assert_eq!(
+            commands,
+            [
+                "systemctl --user daemon-reload",
+                "systemctl --user enable tripplug.service",
+                "systemctl --user restart tripplug.service",
+            ]
         );
+        let launchd = install_plan(
+            Manager::Launchd,
+            Path::new("/Users/a"),
+            &exe(),
+            &arguments(),
+            501,
+        );
+        assert_eq!(
+            launchd.before,
+            [words(&[
+                "launchctl",
+                "bootout",
+                "gui/501/org.umpty.tripplug"
+            ])]
+        );
+        assert_eq!(launchd.commands[0][1], "bootstrap");
     }
 
     #[test]

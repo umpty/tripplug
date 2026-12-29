@@ -15,6 +15,7 @@ use crate::action::{FORBID, SystemActor};
 use crate::control::{self, Request, Response, Server};
 use crate::device::{Device, Identity, escape};
 use crate::error::Error;
+use crate::files;
 use crate::known::Known;
 use crate::monitor::{Monitor, Reading, SystemClock};
 use crate::paths;
@@ -267,6 +268,9 @@ struct ActArgs {
     /// it is seen
     #[arg(long)]
     service: bool,
+    /// Start although the password is not asked at once after locking (macOS)
+    #[arg(long)]
+    accept_no_password: bool,
 }
 
 #[derive(Subcommand)]
@@ -291,6 +295,9 @@ struct RemoveArgs {
     /// Show what would be removed and run, and do nothing
     #[arg(long)]
     dry_run: bool,
+    /// Also remove the list of known devices, the settings and the log
+    #[arg(long)]
+    all: bool,
 }
 
 #[derive(Args)]
@@ -710,6 +717,8 @@ struct Live {
     settings_path: PathBuf,
     known_path: PathBuf,
     stamp: Option<(SystemTime, u64)>,
+    /// What this account cannot do of what was asked for.
+    off_note: Option<String>,
 }
 
 fn stamp_of(path: &std::path::Path) -> Option<(SystemTime, u64)> {
@@ -717,7 +726,18 @@ fn stamp_of(path: &std::path::Path) -> Option<(SystemTime, u64)> {
     Some((meta.modified().ok()?, meta.len()))
 }
 
+/// What `on` says about itself, with what only this part knows.
+fn with_note(mut snapshot: control::Snapshot, note: Option<&String>) -> control::Snapshot {
+    snapshot.notes.extend(note.cloned());
+    snapshot
+}
+
 impl Live {
+    fn with_off_note(mut self, note: Option<String>) -> Self {
+        self.off_note = note;
+        self
+    }
+
     fn new(server: Option<Server>, settings_path: PathBuf, known_path: PathBuf) -> Self {
         let stamp = stamp_of(&known_path);
         Self {
@@ -725,6 +745,7 @@ impl Live {
             settings_path,
             known_path,
             stamp,
+            off_note: None,
         }
     }
 
@@ -739,11 +760,13 @@ impl Around for Live {
     fn serve(&mut self, handle: &mut dyn FnMut(Request) -> Response) {
         let mut reload = false;
         let settings_path = &self.settings_path;
+        let off_note = self.off_note.clone();
         if let Some(server) = &self.server {
             server.poll(&mut |request| {
                 reload |= request == Request::Reload;
                 let mut response = handle(request);
                 if let Response::Status(snapshot) = &mut response {
+                    **snapshot = with_note(std::mem::take(&mut **snapshot), off_note.as_ref());
                     // What the settings say now, not what they said at the start.
                     snapshot.off_allowed = Settings::load_to_act(settings_path)
                         .is_ok_and(|settings| settings.off_allowed());
@@ -884,8 +907,12 @@ fn announce(
             HOLDOFF.as_secs(),
             GRACE.as_secs()
         ));
+        say(&off_held_back_text());
         if cfg!(target_os = "macos") && !is_root() {
             say(&"switching off needs root on macOS: for this account it will lock instead");
+        }
+        if acting && let Some(note) = actor.off_right() {
+            say(&note);
         }
     }
     let unknown_here = readings
@@ -922,6 +949,9 @@ fn is_root() -> bool {
 }
 
 fn run_act(args: &ActArgs, acting: bool) -> Result<ExitCode, Failure> {
+    if acting {
+        check_password(probe::password_asked(), args.accept_no_password)?;
+    }
     let Armed {
         rules,
         known,
@@ -955,7 +985,12 @@ fn run_act(args: &ActArgs, acting: bool) -> Result<ExitCode, Failure> {
         )?),
         _ => None,
     };
-    let mut live = Live::new(server, settings_path, known_path);
+    let off_note = if acting && rules.wants_off() {
+        actor.off_right()
+    } else {
+        None
+    };
+    let mut live = Live::new(server, settings_path, known_path).with_off_note(off_note.clone());
     let mut pipe = Pipe::start(log);
     if acting {
         pipe.line(&format!("started, pid {}", std::process::id()));
@@ -985,6 +1020,38 @@ fn run_act(args: &ActArgs, acting: bool) -> Result<ExitCode, Failure> {
 fn state_directory() -> Result<PathBuf, Error> {
     paths::directory(false, env)
         .ok_or_else(|| Error::Usage("there is no place for the state: set HOME".into()))
+}
+
+/// Refuses to start when no password is asked at once after locking, unless it is accepted.
+fn check_password(asked: Option<bool>, accept: bool) -> Result<(), Error> {
+    if asked == Some(false) && !accept {
+        return Err(Error::Refused(format!(
+            "the password is not asked at once after the screen is locked, so a lock is opened again without it. Set it in {}. To start anyway, add --accept-no-password",
+            probe::SCREENLOCK_PLACE
+        )));
+    }
+    Ok(())
+}
+
+/// Waits until the running `on` answers with exactly these rules.
+fn wait_for_rules(
+    path: &std::path::Path,
+    expected: &[String],
+    limit: Duration,
+) -> Result<(), String> {
+    let ends = std::time::Instant::now() + limit;
+    loop {
+        let last = match control::ask(path, Request::Status) {
+            Ok(Response::Status(snapshot)) if snapshot.rules == expected => return Ok(()),
+            Ok(Response::Status(_)) => "it answers, but not with these rules".to_string(),
+            Ok(_) => "it gave an answer that is not a status".to_string(),
+            Err(why) => format!("it does not answer ({why})"),
+        };
+        if std::time::Instant::now() >= ends {
+            return Err(last);
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
 }
 
 /// Tells a running `on`, if one answers, that the files changed.
@@ -1059,6 +1126,18 @@ fn run_status(args: &StatusArgs) -> Result<ExitCode, Failure> {
             if snapshot.off_allowed { "" } else { "not " },
             snapshot.known_entries
         )?;
+        if snapshot.lock_unconfirmed {
+            writeln!(
+                out,
+                "the system does not confirm that it is locked: it tries once a minute"
+            )?;
+        }
+        if let Some(seconds) = snapshot.off_held_back_seconds {
+            writeln!(
+                out,
+                "switching off is held back for {seconds} s more (after the start and after waking up): a cord that goes now only locks"
+            )?;
+        }
         if let Some(seconds) = snapshot.off_in_seconds {
             writeln!(out, "switching off in {seconds} s unless the cord is back")?;
         }
@@ -1149,6 +1228,10 @@ fn run_allow_off(args: &AllowArgs) -> Result<ExitCode, Failure> {
         "switching off is allowed, in {}. Locking stays the default",
         path.display()
     ));
+    let actor = SystemActor::new(&settings.commands, std::env::var_os(FORBID).is_some());
+    if let Some(note) = actor.off_right() {
+        say(&note);
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1188,6 +1271,7 @@ fn run_service_install(args: &InstallArgs) -> Result<ExitCode, Failure> {
     let (rules, known, known_path, settings, settings_path) = check_start(act)?;
     let actor = SystemActor::new(&settings.commands, std::env::var_os(FORBID).is_some());
     actor.check().map_err(Error::Refused)?;
+    check_password(probe::password_asked(), act.accept_no_password)?;
     let present = system::list()?;
     let present = devices_of(&present);
     for cord in &rules.cords {
@@ -1207,6 +1291,9 @@ fn run_service_install(args: &InstallArgs) -> Result<ExitCode, Failure> {
         "--rescan".into(),
         act.timing.rescan.to_string(),
     ];
+    if act.accept_no_password {
+        arguments.push("--accept-no-password".into());
+    }
     if let Some(unknown) = &act.unknown {
         arguments.extend(["--unknown".to_string(), unknown.clone()]);
     }
@@ -1231,8 +1318,25 @@ fn run_service_install(args: &InstallArgs) -> Result<ExitCode, Failure> {
         }
         return Ok(ExitCode::SUCCESS);
     }
-    for line in service::install(&plan, manager).map_err(Error::Refused)? {
+    if rules.wants_off() {
+        writeln!(out, "{}", off_held_back_text())?;
+        if let Some(note) = actor.off_right() {
+            writeln!(out, "{note}")?;
+        }
+    }
+    for line in service::install(&plan).map_err(Error::Refused)? {
         writeln!(out, "{line}")?;
+    }
+    let control = state_directory()?.join("control.json");
+    let expected = describe_rules(&rules, None);
+    wait_for_rules(&control, &expected, Duration::from_secs(20)).map_err(|why| {
+        Error::Refused(format!(
+            "the service was started, but it does not run with these rules yet: {why}. Look with tripplug status"
+        ))
+    })?;
+    writeln!(out, "it runs with these rules:")?;
+    for rule in &expected {
+        writeln!(out, "  {rule}")?;
     }
     writeln!(
         out,
@@ -1241,9 +1345,24 @@ fn run_service_install(args: &InstallArgs) -> Result<ExitCode, Failure> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Said at install and at the start: the cord that goes early only locks.
+fn off_held_back_text() -> String {
+    format!(
+        "switching off waits {} s after the start and after waking up: a cord that goes earlier only locks, and the switching off does not come later",
+        HOLDOFF.as_secs()
+    )
+}
+
 fn run_service_remove(args: &RemoveArgs) -> Result<ExitCode, Failure> {
     let manager = Manager::here();
     let plan = service::remove_plan(manager, &service_base(manager)?, user_id());
+    let state = state_directory()?;
+    let control = state.join("control.json");
+    let files = [
+        known_path(None)?,
+        file(None, true, "settings.json")?,
+        state.join("tripplug.log"),
+    ];
     let mut out = io::stdout().lock();
     if args.dry_run {
         for command in &plan.commands {
@@ -1252,9 +1371,20 @@ fn run_service_remove(args: &RemoveArgs) -> Result<ExitCode, Failure> {
         if let Some(file) = &plan.file {
             writeln!(out, "would remove {}", file.display())?;
         }
+        writeln!(out, "would remove {}", control.display())?;
+        for file in files.iter().filter(|file| file.exists()) {
+            if args.all {
+                writeln!(out, "would remove {}", file.display())?;
+            } else {
+                writeln!(out, "stays: {}", file.display())?;
+            }
+        }
         return Ok(ExitCode::SUCCESS);
     }
     for line in service::remove(&plan).map_err(Error::Refused)? {
+        writeln!(out, "{line}")?;
+    }
+    for line in files::clear_state(&files, &control, args.all).map_err(Error::Refused)? {
         writeln!(out, "{line}")?;
     }
     Ok(ExitCode::SUCCESS)
@@ -1289,6 +1419,7 @@ mod tests {
             cord: cord.iter().map(ToString::to_string).collect(),
             settings: None,
             service: false,
+            accept_no_password: false,
         }
     }
 
@@ -1465,6 +1596,89 @@ mod tests {
         assert!(asker.join().unwrap().is_ok());
         assert!(live.refresh().is_some());
         live.end();
+    }
+
+    #[test]
+    fn no_password_at_once_after_locking_is_refused_unless_it_is_accepted() {
+        assert!(check_password(Some(true), false).is_ok());
+        assert!(
+            check_password(None, false).is_ok(),
+            "not asked here, or not told"
+        );
+        let refused = check_password(Some(false), false).unwrap_err().to_string();
+        assert!(refused.contains(probe::SCREENLOCK_PLACE), "{refused}");
+        assert!(refused.contains("--accept-no-password"), "{refused}");
+        assert!(check_password(Some(false), true).is_ok());
+    }
+
+    #[test]
+    fn the_install_waits_for_the_rules_it_wrote_and_only_those() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("control.json");
+        let server = Server::start(path.clone()).unwrap();
+        let rules = vec!["a device that is not known appears: lock".to_string()];
+        let answering = rules.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let helper = thread::spawn(move || {
+            while !stopped.load(Ordering::Relaxed) {
+                server.poll(&mut |_| {
+                    Response::Status(Box::new(control::Snapshot {
+                        rules: answering.clone(),
+                        ..control::Snapshot::default()
+                    }))
+                });
+                thread::sleep(Duration::from_millis(10));
+            }
+            server.end();
+        });
+        assert_eq!(
+            wait_for_rules(&path, &rules, Duration::from_secs(5)),
+            Ok(())
+        );
+        let other = vec!["the cord 1:2#x goes: lock".to_string()];
+        let error = wait_for_rules(&path, &other, Duration::from_millis(600)).unwrap_err();
+        assert!(error.contains("not with these rules"), "{error}");
+        stop.store(true, Ordering::Relaxed);
+        helper.join().unwrap();
+        let none = wait_for_rules(&path, &rules, Duration::from_millis(300)).unwrap_err();
+        assert!(none.contains("does not answer"), "{none}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_list_that_others_can_write_is_not_taken_over_while_on_runs() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let known_path = directory.path().join("known.json");
+        Known::from_devices(&[crate::device::tests::device("a", "1:2")])
+            .save(&known_path)
+            .unwrap();
+        let mut live = Live::new(
+            None,
+            directory.path().join("settings.json"),
+            known_path.clone(),
+        );
+        Known::from_devices(&[
+            crate::device::tests::device("a", "1:2"),
+            crate::device::tests::device("evil", "6:6"),
+        ])
+        .save(&known_path)
+        .unwrap();
+        std::fs::set_permissions(&known_path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert_eq!(live.refresh(), None);
+    }
+
+    #[test]
+    fn what_the_account_may_not_do_is_in_the_status() {
+        let snapshot = with_note(
+            control::Snapshot::default(),
+            Some(&"this account may not switch off: it will only lock".to_string()),
+        );
+        assert_eq!(
+            snapshot.notes,
+            ["this account may not switch off: it will only lock"]
+        );
     }
 
     /// Waits a little for real, so that a question from another thread can come.

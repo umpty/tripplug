@@ -14,8 +14,12 @@ use std::time::Duration;
 use crate::device::Identity;
 use crate::policy::Reason;
 
-/// How long after a lock that did not work the next try comes.
-pub const RETRY_LOCK: Duration = Duration::from_secs(2);
+/// How long after a lock that did not work the next try comes, for the first tries.
+pub const RETRY_LOCK: Duration = Duration::from_secs(3);
+/// How many tries are made at that rate.
+pub const FAST_TRIES: u32 = 3;
+/// After those, how long between tries.
+pub const RETRY_SLOW: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -61,6 +65,7 @@ pub enum Effect {
 }
 
 #[derive(Clone, Debug)]
+#[expect(clippy::struct_excessive_bools, reason = "each is a fact of its own")]
 pub struct Guard {
     reasons: BTreeMap<Key, Entry>,
     locked: bool,
@@ -69,6 +74,8 @@ pub struct Guard {
     armed: BTreeSet<Identity>,
     unknown_rule: bool,
     next_lock: Option<Duration>,
+    tries: u32,
+    blind: bool,
 }
 
 impl Guard {
@@ -83,18 +90,21 @@ impl Guard {
             armed: BTreeSet::new(),
             unknown_rule,
             next_lock: None,
+            tries: 0,
+            blind: false,
         }
     }
 
     pub fn phase(&self) -> Phase {
-        if self.paused {
-            Phase::Paused
-        } else if !self.reasons.is_empty() {
+        let away = self.cords.iter().any(|cord| !self.armed.contains(cord));
+        if !self.paused && !self.reasons.is_empty() {
             Phase::Triggered
-        } else if self.unknown_rule || !self.armed.is_empty() {
-            Phase::Guarding
-        } else {
+        } else if self.blind || away || (!self.unknown_rule && self.armed.is_empty()) {
             Phase::NotGuarding
+        } else if self.paused {
+            Phase::Paused
+        } else {
+            Phase::Guarding
         }
     }
 
@@ -112,6 +122,42 @@ impl Guard {
             self.armed.insert(cord.clone());
             self.resolve(&Key::Cord(cord.clone()));
         }
+    }
+
+    /// A cord was seen going: it is not armed any more, in whatever phase.
+    pub fn cord_left(&mut self, cord: &Identity) {
+        self.armed.remove(cord);
+    }
+
+    /// Whether no device can be read at the moment.
+    pub fn set_blind(&mut self, blind: bool) {
+        self.blind = blind;
+    }
+
+    /// Whether the lock is not confirmed after the tries that were made.
+    pub fn lock_unconfirmed(&self) -> bool {
+        !self.locked && !self.reasons.is_empty() && self.tries >= FAST_TRIES
+    }
+
+    /// Whether this device is one of the cords.
+    pub fn is_cord(&self, device: &Identity) -> bool {
+        self.cords.contains(device)
+    }
+
+    /// The tries of the lock that did not work since the last trigger.
+    pub fn tries(&self) -> u32 {
+        self.tries
+    }
+
+    /// What waits for switching off is over, and what called for it stays called for.
+    /// Whether anything waited.
+    pub fn cancel_offs(&mut self) -> bool {
+        let mut any = false;
+        for entry in self.reasons.values_mut() {
+            any |= entry.off_due.take().is_some();
+        }
+        self.clean();
+        any
     }
 
     pub fn is_paused(&self) -> bool {
@@ -154,6 +200,7 @@ impl Guard {
         };
         self.locked = false;
         self.next_lock = None;
+        self.tries = 0;
         vec![Effect::Lock]
     }
 
@@ -169,7 +216,18 @@ impl Guard {
     /// The result of a lock.
     pub fn lock_result(&mut self, worked: bool, now: Duration) {
         self.locked = worked;
-        self.next_lock = if worked { None } else { Some(now + RETRY_LOCK) };
+        if worked {
+            self.tries = 0;
+            self.next_lock = None;
+        } else {
+            self.tries += 1;
+            let wait = if self.tries < FAST_TRIES {
+                RETRY_LOCK
+            } else {
+                RETRY_SLOW
+            };
+            self.next_lock = Some(now + wait);
+        }
         self.clean();
     }
 
@@ -178,7 +236,7 @@ impl Guard {
         self.resolve(key);
     }
 
-    pub fn pause(&mut self, on: bool) {
+    pub fn pause(&mut self, on: bool, now: Duration) {
         self.paused = on;
         if on {
             for entry in self.reasons.values_mut() {
@@ -186,6 +244,8 @@ impl Guard {
             }
             self.next_lock = None;
             self.clean();
+        } else if !self.locked && !self.reasons.is_empty() {
+            self.next_lock = Some(now);
         }
     }
 
@@ -275,7 +335,7 @@ mod tests {
                     now,
                 ),
                 Input::Pause(on) => {
-                    guard.pause(*on);
+                    guard.pause(*on, now);
                     Vec::new()
                 }
                 Input::LockWorked => {
@@ -359,13 +419,13 @@ mod tests {
                 Input::Cord(false),
                 Input::LockFailed,
                 Input::Wait(1),
-                Input::Wait(1),
+                Input::Wait(2),
                 Input::LockWorked,
             ],
         );
         assert_eq!(
             phases(&rows),
-            [Triggered, Triggered, Triggered, Triggered, Guarding]
+            [Triggered, Triggered, Triggered, Triggered, NotGuarding]
         );
         assert_eq!(rows[2].1, []);
         assert_eq!(rows[3].1, [Effect::Lock]);
@@ -447,7 +507,7 @@ mod tests {
         guard.trigger(Key::Cord(cord()), Reason::CordGone, None, T0);
         guard.lock_result(true, T0);
         assert_eq!(guard.cords(), [(cord(), false)]);
-        assert_eq!(guard.phase(), Guarding, "a stranger can still fire");
+        assert_eq!(guard.phase(), NotGuarding, "the cord is away");
         let mut only_cord = Guard::new(vec![cord()], false);
         only_cord.arm(&cord());
         only_cord.trigger(Key::Cord(cord()), Reason::CordGone, None, T0);
@@ -461,6 +521,7 @@ mod tests {
             guard(),
             &[
                 Input::Cord(true),
+                Input::LockWorked,
                 Input::Pause(true),
                 Input::Wait(20),
                 Input::Cord(true),
@@ -470,12 +531,20 @@ mod tests {
         );
         assert_eq!(
             phases(&rows),
-            [Triggered, Paused, Paused, Paused, Triggered, Triggered]
+            [
+                Triggered,
+                Triggered,
+                NotGuarding,
+                NotGuarding,
+                NotGuarding,
+                NotGuarding,
+                NotGuarding
+            ]
         );
-        assert_eq!(rows[2].1, []);
-        assert_eq!(rows[3].1, [], "nothing is done while paused");
+        assert_eq!(rows[3].1, []);
+        assert_eq!(rows[4].1, [], "nothing is done while paused");
         assert_eq!(
-            rows[5].1,
+            rows[6].1,
             [],
             "the switch off that was cancelled does not come back"
         );
@@ -484,30 +553,126 @@ mod tests {
     #[test]
     fn a_trigger_during_a_pause_is_not_remembered() {
         let mut guard = guard();
-        guard.pause(true);
+        guard.pause(true, T0);
         assert_eq!(
             guard.trigger(stranger("x"), Reason::UnknownDevice, None, T0),
             []
         );
-        guard.pause(false);
+        guard.pause(false, T0);
         assert_eq!(guard.phase(), Guarding);
         assert!(!guard.is_paused());
     }
 
     #[test]
-    fn a_lock_that_does_not_work_is_tried_again_and_never_given_up() {
+    fn a_lock_that_does_not_work_is_tried_three_times_at_three_seconds_and_then_once_a_minute() {
         let mut guard = guard();
         guard.trigger(stranger("a"), Reason::UnknownDevice, None, T0);
         guard.lock_result(false, T0);
-        let mut tries = 0;
-        for second in 1..=20 {
-            let now = T0 + Duration::from_secs(second);
-            if !guard.due(now).is_empty() {
-                tries += 1;
-                guard.lock_result(false, now);
-            }
+        assert!(!guard.lock_unconfirmed());
+        assert_eq!(guard.due(T0 + Duration::from_secs(2)), []);
+        let second = T0 + Duration::from_secs(3);
+        assert_eq!(guard.due(second), [Effect::Lock]);
+        guard.lock_result(false, second);
+        assert!(
+            !guard.lock_unconfirmed(),
+            "two tries are not enough to say it"
+        );
+        let third = T0 + Duration::from_secs(6);
+        assert_eq!(guard.due(third), [Effect::Lock]);
+        guard.lock_result(false, third);
+        assert!(guard.lock_unconfirmed());
+        assert_eq!(guard.due(third + Duration::from_secs(59)), []);
+        let mut now = third;
+        for _ in 0..5 {
+            now += RETRY_SLOW;
+            assert_eq!(guard.due(now), [Effect::Lock]);
+            guard.lock_result(false, now);
         }
-        assert_eq!(tries, 10);
+        assert_eq!(guard.phase(), Triggered, "it never gives up");
+        guard.lock_result(true, now);
+        assert!(!guard.lock_unconfirmed());
+        assert_eq!(guard.phase(), Guarding);
+    }
+
+    #[test]
+    fn a_new_trigger_starts_the_count_of_tries_again() {
+        let mut guard = guard();
+        guard.trigger(stranger("a"), Reason::UnknownDevice, None, T0);
+        for second in [0, 3, 6] {
+            guard.lock_result(false, T0 + Duration::from_secs(second));
+        }
+        assert!(guard.lock_unconfirmed());
+        guard.trigger(stranger("b"), Reason::UnknownDevice, None, T0);
+        assert!(!guard.lock_unconfirmed());
+    }
+
+    #[test]
+    fn a_lock_that_did_not_work_is_done_at_once_when_the_pause_is_over() {
+        let mut guard = guard();
+        guard.trigger(stranger("a"), Reason::UnknownDevice, None, T0);
+        guard.lock_result(false, T0);
+        guard.pause(true, T0 + Duration::from_secs(1));
+        assert_eq!(guard.due(T0 + Duration::from_secs(50)), []);
+        let over = T0 + Duration::from_secs(100);
+        guard.pause(false, over);
+        assert_eq!(guard.due(over), [Effect::Lock]);
+        let mut locked = Guard::new(vec![cord()], true);
+        locked.trigger(stranger("a"), Reason::UnknownDevice, None, T0);
+        locked.lock_result(true, T0);
+        locked.pause(true, T0);
+        locked.pause(false, over);
+        assert_eq!(locked.due(over), [], "a lock that worked is not done again");
+    }
+
+    #[test]
+    fn of_two_times_for_the_same_switch_off_the_first_is_kept() {
+        let mut guard = guard();
+        let key = Key::Cord(cord());
+        guard.trigger(key.clone(), Reason::CordGone, Some(WAIT), T0);
+        guard.trigger(
+            key,
+            Reason::CordGone,
+            Some(WAIT * 3),
+            T0 + Duration::from_secs(1),
+        );
+        assert_eq!(guard.off_due(), Some(T0 + WAIT));
+    }
+
+    #[test]
+    fn a_cord_that_goes_is_not_armed_in_any_phase_and_then_nothing_is_guarding() {
+        let mut only_cord = Guard::new(vec![cord()], false);
+        only_cord.arm(&cord());
+        only_cord.pause(true, T0);
+        only_cord.cord_left(&cord());
+        assert_eq!(only_cord.cords(), [(cord(), false)]);
+        assert_eq!(only_cord.phase(), NotGuarding, "also during a pause");
+        only_cord.pause(false, T0);
+        assert_eq!(only_cord.phase(), NotGuarding);
+        only_cord.arm(&cord());
+        assert_eq!(only_cord.phase(), Guarding);
+    }
+
+    #[test]
+    fn a_cord_that_is_away_means_not_guarding_even_with_a_rule_for_strangers() {
+        let mut guard = guard();
+        guard.cord_left(&cord());
+        assert_eq!(guard.phase(), NotGuarding);
+        guard.pause(true, T0);
+        assert_eq!(guard.phase(), NotGuarding);
+    }
+
+    #[test]
+    fn when_no_device_can_be_read_nothing_is_guarding_unless_it_is_triggered() {
+        let mut guard = guard();
+        guard.set_blind(true);
+        assert_eq!(guard.phase(), NotGuarding);
+        guard.pause(true, T0);
+        assert_eq!(guard.phase(), NotGuarding);
+        guard.pause(false, T0);
+        guard.set_blind(false);
+        assert_eq!(guard.phase(), Guarding);
+        guard.trigger(stranger("a"), Reason::UnknownDevice, None, T0);
+        guard.set_blind(true);
         assert_eq!(guard.phase(), Triggered);
     }
 
@@ -524,7 +689,7 @@ mod tests {
             [Effect::CheckThenOff(key.clone())]
         );
         guard.off_over(&key);
-        assert_eq!(guard.phase(), Guarding);
+        assert_eq!(guard.phase(), NotGuarding, "the cord is away");
         assert_eq!(guard.off_due(), None);
     }
 

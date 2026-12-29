@@ -205,6 +205,10 @@ mod tests {
                 .contains("others can write")
         );
         assert!(Settings::load(&path).is_ok());
+        for mode in [0o620, 0o664] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(Settings::load_to_act(&path).is_err(), "{mode:o}");
+        }
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(Settings::load_to_act(&path).is_ok());
         assert!(Settings::load_to_act(&directory.path().join("none.json")).is_ok());

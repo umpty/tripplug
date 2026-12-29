@@ -14,6 +14,16 @@ use crate::monitor::{Notice, Reading, Source, Unreadable};
 
 const SYSFS: &str = "/sys/bus/usb/devices";
 
+/// Where the devices are listed. A build for testing can be pointed at a made up tree; a
+/// build for use cannot.
+fn sysfs() -> PathBuf {
+    #[cfg(debug_assertions)]
+    if let Some(path) = std::env::var_os("TRIPPLUG_USB_ROOT") {
+        return PathBuf::from(path);
+    }
+    PathBuf::from(SYSFS)
+}
+
 pub struct System {
     root: PathBuf,
     notices: Receiver<Notice>,
@@ -27,7 +37,7 @@ impl System {
         let alive = Arc::new(AtomicBool::new(true));
         super::netlink::listen(sender, Arc::clone(&alive)).map_err(Error::Watch)?;
         Ok(Self {
-            root: PathBuf::from(SYSFS),
+            root: sysfs(),
             notices,
             alive,
         })
@@ -40,15 +50,7 @@ impl Source for System {
     }
 
     fn wait(&mut self, timeout: Duration) -> Result<Option<Notice>, Error> {
-        match self.notices.recv_timeout(timeout) {
-            Ok(notice) => Ok(Some(notice)),
-            Err(RecvTimeoutError::Timeout) => Ok(None),
-            Err(RecvTimeoutError::Disconnected) => {
-                self.alive.store(false, Ordering::Relaxed);
-                std::thread::sleep(timeout);
-                Ok(None)
-            }
-        }
+        Ok(wait_for(&self.notices, &self.alive, timeout))
     }
 
     fn notices_alive(&self) -> bool {
@@ -57,8 +59,22 @@ impl Source for System {
 }
 
 /// The devices that are plugged in now.
+/// The next notice, waiting at most `timeout`. When nobody sends any more it says so and
+/// waits the time out, so that the caller does not spin.
+fn wait_for(notices: &Receiver<Notice>, alive: &AtomicBool, timeout: Duration) -> Option<Notice> {
+    match notices.recv_timeout(timeout) {
+        Ok(notice) => Some(notice),
+        Err(RecvTimeoutError::Timeout) => None,
+        Err(RecvTimeoutError::Disconnected) => {
+            alive.store(false, Ordering::Relaxed);
+            std::thread::sleep(timeout);
+            None
+        }
+    }
+}
+
 pub fn list() -> Result<Vec<Reading>, Error> {
-    read_all(Path::new(SYSFS))
+    read_all(&sysfs())
 }
 
 /// What may make the notices miss a change on this machine, or none.
@@ -202,8 +218,42 @@ fn hex(dir: &Path, file: &str) -> Result<u16, String> {
 pub(super) mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
 
     use super::*;
+
+    #[test]
+    fn waiting_for_a_notice_takes_the_time_given_when_there_is_none() {
+        let (sender, receiver) = mpsc::channel();
+        let alive = AtomicBool::new(true);
+        let started = Instant::now();
+        assert_eq!(
+            wait_for(&receiver, &alive, Duration::from_millis(150)),
+            None
+        );
+        assert!(started.elapsed() >= Duration::from_millis(140));
+        assert!(alive.load(Ordering::Relaxed));
+        sender
+            .send(Notice {
+                added: true,
+                slot: None,
+                vendor: None,
+                product: None,
+            })
+            .unwrap();
+        assert!(wait_for(&receiver, &alive, Duration::from_secs(5)).is_some());
+        drop(sender);
+        let started = Instant::now();
+        assert_eq!(
+            wait_for(&receiver, &alive, Duration::from_millis(150)),
+            None
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(140),
+            "no spinning"
+        );
+        assert!(!alive.load(Ordering::Relaxed));
+    }
 
     /// A tree like sysfs, in a directory of its own.
     pub(in crate::system) struct Tree(pub(in crate::system) tempfile::TempDir);

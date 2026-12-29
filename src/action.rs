@@ -29,14 +29,19 @@ const REAL_IN_A_VM: &str = "TRIPPLUG_NEVER_SET_THIS";
 
 type Argv = Vec<String>;
 
+/// Finds what locks and the session to look at. It is asked again at every lock, because the
+/// session of the user can end and another can begin while this goes on.
+type Finder = Box<dyn Fn() -> (Vec<Argv>, Option<String>)>;
+
 pub struct SystemActor {
     custom_lock: Vec<Argv>,
     custom_off: Vec<Argv>,
-    /// What the system is told to lock with, found at the start.
-    lock: Vec<Argv>,
-    /// The session that logind locks, to see that it is locked.
-    session: Option<String>,
+    finder: Finder,
+    /// The program that asks logind, by name.
+    loginctl: String,
     forbid_builtin: bool,
+    /// Set by a test that stands in for the system: its commands harm nothing.
+    stand_in: bool,
 }
 
 fn words(list: &[&[&str]]) -> Vec<Argv> {
@@ -147,17 +152,18 @@ fn session_of_user() -> Option<String> {
 
 impl SystemActor {
     pub fn new(commands: &Commands, forbid_builtin: bool) -> Self {
-        let (lock, session) = if !commands.lock.is_empty() || forbid_builtin {
-            (Vec::new(), None)
+        let finder: Finder = if !commands.lock.is_empty() || forbid_builtin {
+            Box::new(|| (Vec::new(), None))
         } else {
-            builtin_lock(&std::env::var("PATH").unwrap_or_default())
+            Box::new(|| builtin_lock(&std::env::var("PATH").unwrap_or_default()))
         };
         Self {
             custom_lock: commands.lock.clone(),
             custom_off: commands.off.clone(),
-            lock,
-            session,
+            finder,
+            loginctl: "loginctl".into(),
             forbid_builtin,
+            stand_in: false,
         }
     }
 
@@ -178,7 +184,7 @@ impl SystemActor {
                 None => Ok(()),
             };
         }
-        if self.forbid_builtin || !self.lock.is_empty() {
+        if self.forbid_builtin || !(self.finder)().0.is_empty() {
             return Ok(());
         }
         Err("nothing here can lock this computer for you without a password: loginctl cannot find your session, and there is no xdg-screensaver or gnome-screensaver-command. Name a command for lock in the settings".into())
@@ -186,7 +192,7 @@ impl SystemActor {
 
     /// The commands that will be tried, written for a person.
     pub fn describe(&self, action: Action) -> String {
-        let list = self.commands(action);
+        let list = self.commands(action).0;
         if list.is_empty() {
             return if self.forbid_builtin {
                 "none: the commands of the system are refused here".into()
@@ -211,38 +217,43 @@ impl SystemActor {
             !(cfg!(test)
                 && own.is_empty()
                 && !self.forbid_builtin
+                && !self.stand_in
                 && std::env::var_os(REAL_IN_A_VM).is_none()),
             "a test reached the real action of the system"
         );
     }
 
-    fn commands(&self, action: Action) -> Vec<Argv> {
-        let (own, system) = match action {
-            Action::Lock => (&self.custom_lock, self.lock.clone()),
-            Action::Off => (&self.custom_off, builtin_off()),
+    /// What is tried for an action, and the session of the user to look at. For a lock it is
+    /// looked up now.
+    fn commands(&self, action: Action) -> (Vec<Argv>, Option<String>) {
+        let own = match action {
+            Action::Lock => &self.custom_lock,
+            Action::Off => &self.custom_off,
         };
         if !own.is_empty() {
-            own.clone()
+            (own.clone(), None)
         } else if self.forbid_builtin {
-            Vec::new()
+            (Vec::new(), None)
+        } else if action == Action::Lock {
+            (self.finder)()
         } else {
-            system
+            (builtin_off(), None)
         }
     }
 
     /// Whether the session that logind was asked to lock says that it is locked.
-    fn is_locked(&self) -> bool {
-        let Some(id) = &self.session else {
+    fn is_locked(&self, session: Option<&str>) -> bool {
+        let Some(id) = session else {
             return true;
         };
         let started = Instant::now();
         loop {
             let said = capture(
                 &[
-                    "loginctl".into(),
+                    self.loginctl.clone(),
                     "--no-ask-password".into(),
                     "show-session".into(),
-                    id.clone(),
+                    id.to_string(),
                     "-p".into(),
                     "LockedHint".into(),
                     "--value".into(),
@@ -263,7 +274,7 @@ impl SystemActor {
 impl Actor for SystemActor {
     fn act(&mut self, action: Action) -> Result<(), String> {
         self.refuse_a_test(action);
-        let list = self.commands(action);
+        let (list, session) = self.commands(action);
         if list.is_empty() {
             return Err("the commands of the system are refused in this environment".into());
         }
@@ -279,8 +290,8 @@ impl Actor for SystemActor {
                 Ok(())
                     if action == Action::Lock
                         && !own
-                        && command[0] == "loginctl"
-                        && !self.is_locked() =>
+                        && command[0] == self.loginctl
+                        && !self.is_locked(session.as_deref()) =>
                 {
                     errors
                         .push("loginctl: it ended well and the session is not locked".to_string());
@@ -290,6 +301,66 @@ impl Actor for SystemActor {
             }
         }
         Err(errors.join("; "))
+    }
+}
+
+/// What logind says about switching off by this user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerOff {
+    Allowed,
+    AsksForAPassword,
+    Refused,
+    Unknown,
+}
+
+/// The answer of `CanPowerOff`, as `busctl` writes it.
+pub fn parse_can_power_off(output: &str) -> PowerOff {
+    match output
+        .trim()
+        .strip_prefix("s \"")
+        .and_then(|rest| rest.strip_suffix('"'))
+    {
+        Some("yes") => PowerOff::Allowed,
+        Some("challenge") => PowerOff::AsksForAPassword,
+        Some("no" | "na") => PowerOff::Refused,
+        _ => PowerOff::Unknown,
+    }
+}
+
+impl SystemActor {
+    /// Whether the user may switch off, found out without switching off. A sentence when it
+    /// is not so, or cannot be told. Nothing when the user's own command is used or the
+    /// commands of the system are refused.
+    pub fn off_right(&self) -> Option<String> {
+        if !self.custom_off.is_empty() || self.forbid_builtin || !cfg!(target_os = "linux") {
+            return None;
+        }
+        let asked = capture(
+            &[
+                "busctl".into(),
+                "--system".into(),
+                "--no-pager".into(),
+                "call".into(),
+                "org.freedesktop.login1".into(),
+                "/org/freedesktop/login1".into(),
+                "org.freedesktop.login1.Manager".into(),
+                "CanPowerOff".into(),
+            ],
+            LOCK_LIMIT,
+        );
+        match asked.as_deref().map(parse_can_power_off) {
+            Ok(PowerOff::Allowed) => None,
+            Ok(PowerOff::AsksForAPassword) => {
+                Some("this account may not switch off without a password: it will only lock".into())
+            }
+            Ok(PowerOff::Refused) => {
+                Some("this account may not switch off: it will only lock".into())
+            }
+            _ => Some(
+                "it could not be found out whether this account may switch off: it may only lock"
+                    .into(),
+            ),
+        }
     }
 }
 
@@ -445,13 +516,168 @@ mod tests {
     }
 
     #[test]
+    fn what_switches_off_is_exactly_this_on_each_system() {
+        let off = builtin_off();
+        if cfg!(target_os = "macos") {
+            assert_eq!(off, words(&[&["/sbin/shutdown", "-h", "now"]]));
+        } else if cfg!(windows) {
+            assert_eq!(off, words(&[&["shutdown", "/s", "/t", "0"]]));
+        } else {
+            assert_eq!(
+                off,
+                words(&[&["systemctl", "poweroff"], &["shutdown", "-h", "now"]])
+            );
+        }
+        for command in &off {
+            for word in command {
+                assert!(
+                    !["reboot", "restart", "/r"].contains(&word.as_str()),
+                    "{command:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn what_locks_is_exactly_this_on_macos_and_windows() {
+        let (lock, session) = builtin_lock("");
+        if cfg!(target_os = "macos") {
+            assert_eq!(lock, words(&[&["/usr/bin/pmset", "displaysleepnow"]]));
+        } else if cfg!(windows) {
+            assert_eq!(
+                lock,
+                words(&[&["rundll32.exe", "user32.dll,LockWorkStation"]])
+            );
+        }
+        assert_eq!(session, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_that_does_not_end_in_time_is_stopped_and_is_gone() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("pid");
+        let command = argv(&[
+            "sh",
+            "-c",
+            &format!("echo $$ > '{}'; exec sleep 30", file.display()),
+        ]);
+        let started = Instant::now();
+        let error = capture(&command, Duration::from_millis(500)).unwrap_err();
+        assert!(error.contains("did not end"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let pid = std::fs::read_to_string(&file).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let alive = Command::new("kill")
+            .args(["-0", pid.trim()])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        assert!(!alive, "the command is still running");
+    }
+
+    #[test]
+    fn the_session_and_the_commands_are_looked_up_again_at_every_lock() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("sessions");
+        let calls = Rc::new(Cell::new(0));
+        let counted = Rc::clone(&calls);
+        let written = file.clone();
+        let mut actor = SystemActor {
+            custom_lock: vec![],
+            custom_off: vec![],
+            finder: Box::new(move || {
+                counted.set(counted.get() + 1);
+                let id = format!("c{}", counted.get());
+                (
+                    vec![argv(&[
+                        "sh",
+                        "-c",
+                        &format!("echo \"$0\" >> '{}'", written.display()),
+                        &id,
+                    ])],
+                    Some(id),
+                )
+            }),
+            loginctl: "loginctl".into(),
+            forbid_builtin: false,
+            stand_in: true,
+        };
+        assert_eq!(actor.act(Action::Lock), Ok(()));
+        assert_eq!(actor.act(Action::Lock), Ok(()));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "c1\nc2\n");
+    }
+
+    #[cfg(unix)]
+    fn fake_loginctl(directory: &Path, hint: &str) -> String {
+        use std::os::unix::fs::PermissionsExt as _;
+        let file = directory.join("loginctl");
+        std::fs::write(
+            &file,
+            format!("#!/bin/sh\ncase \"$*\" in *show-session*) echo {hint};; esac\nexit 0\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        file.display().to_string()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_of_logind_that_ended_well_counts_only_when_the_session_says_it_is_locked() {
+        let directory = tempfile::tempdir().unwrap();
+        for (hint, worked) in [("yes", true), ("no", false)] {
+            let program = fake_loginctl(directory.path(), hint);
+            let command = argv(&[&program, "--no-ask-password", "lock-session", "c2"]);
+            let mut actor = SystemActor {
+                custom_lock: vec![],
+                custom_off: vec![],
+                finder: Box::new(move || (vec![command.clone()], Some("c2".into()))),
+                loginctl: program,
+                forbid_builtin: false,
+                stand_in: true,
+            };
+            let result = actor.act(Action::Lock);
+            assert_eq!(result.is_ok(), worked, "{hint}: {result:?}");
+            if !worked {
+                assert!(result.unwrap_err().contains("not locked"));
+            }
+        }
+    }
+
+    #[test]
+    fn what_logind_says_about_switching_off_is_read() {
+        assert_eq!(parse_can_power_off("s \"yes\"\n"), PowerOff::Allowed);
+        assert_eq!(
+            parse_can_power_off("s \"challenge\"\n"),
+            PowerOff::AsksForAPassword
+        );
+        assert_eq!(parse_can_power_off("s \"no\"\n"), PowerOff::Refused);
+        assert_eq!(parse_can_power_off("s \"na\"\n"), PowerOff::Refused);
+        assert_eq!(parse_can_power_off(""), PowerOff::Unknown);
+        assert_eq!(parse_can_power_off("s \"maybe\""), PowerOff::Unknown);
+    }
+
+    #[test]
+    fn a_test_cannot_reach_the_real_action_through_another_door() {
+        let actor = SystemActor::new(&Commands::default(), true);
+        assert!(
+            actor.off_right().is_none(),
+            "nothing is asked when it is refused"
+        );
+    }
+
+    #[test]
     fn the_start_check_says_what_is_missing() {
         let none = SystemActor {
             custom_lock: vec![],
             custom_off: vec![],
-            lock: vec![],
-            session: None,
+            finder: Box::new(|| (vec![], None)),
+            loginctl: "loginctl".into(),
             forbid_builtin: false,
+            stand_in: true,
         };
         assert!(
             none.check()
@@ -459,7 +685,7 @@ mod tests {
                 .contains("Name a command for lock")
         );
         let some = SystemActor {
-            lock: vec![argv(&["loginctl"])],
+            finder: Box::new(|| (vec![argv(&["loginctl"])], None)),
             ..none
         };
         assert_eq!(some.check(), Ok(()));
@@ -483,7 +709,7 @@ mod tests {
         };
         let actor = SystemActor::new(&own, false);
         assert_eq!(actor.describe(Action::Lock), "mine lock");
-        assert_eq!(actor.commands(Action::Off), builtin_off());
+        assert_eq!(actor.commands(Action::Off).0, builtin_off());
         assert!(actor.describe(Action::Off).contains(&builtin_off()[0][0]));
     }
 
@@ -494,8 +720,8 @@ mod tests {
             off: vec![],
         };
         let mut actor = SystemActor::new(&own, true);
-        assert_eq!(actor.commands(Action::Lock), [argv(&["mine"])]);
-        assert_eq!(actor.commands(Action::Off), Vec::<Argv>::new());
+        assert_eq!(actor.commands(Action::Lock).0, [argv(&["mine"])]);
+        assert_eq!(actor.commands(Action::Off).0, Vec::<Argv>::new());
         assert!(actor.describe(Action::Off).starts_with("none"));
         assert!(actor.act(Action::Off).unwrap_err().contains("refused"));
     }
