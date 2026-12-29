@@ -124,7 +124,15 @@ fn describe(info: &DeviceInfo) -> Device {
         manufacturer: info.manufacturer_string().map(clip),
         name: info.product_string().map(clip),
         classes,
-        role: if class == 9 { Role::Hub } else { Role::Device },
+        // Only a device of which every function is a hub: what it says in one place is not enough.
+        role: if (class == 9 || class == 0)
+            && info.interfaces().count() > 0
+            && info.interfaces().all(|interface| interface.class() == 9)
+        {
+            Role::Hub
+        } else {
+            Role::Device
+        },
     }
 }
 

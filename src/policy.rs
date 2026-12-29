@@ -3,7 +3,7 @@
 use std::fmt::{self, Display};
 use std::time::Duration;
 
-use crate::device::{Identity, Role};
+use crate::device::{Identity, Role, is_controller_place};
 use crate::known::Known;
 use crate::monitor::{Event, Kind, Subject};
 
@@ -73,8 +73,14 @@ impl Rules {
                     action,
                     reason: Reason::UnknownDevice,
                 }),
-            (Kind::Unreadable | Kind::PluggedGone, _) => self.unknown.map(|action| Verdict {
-                action,
+            (Kind::Unreadable, Subject::Unread(unreadable))
+                if is_controller_place(&unreadable.slot) =>
+            {
+                None
+            }
+            // Not read, so not known: it locks, and never switches off.
+            (Kind::Unreadable, _) => self.unknown.map(|_| Verdict {
+                action: Action::Lock,
                 reason: Reason::CannotRead,
             }),
             (Kind::Unplugged, Subject::Device(device)) if device.role == Role::Device => self
@@ -87,6 +93,8 @@ impl Rules {
                     action,
                     reason: Reason::CordGone,
                 }),
+            // Seen for too short a time to read (`PluggedGone`) is named, and never a reason by
+            // itself, as are the rest.
             _ => None,
         }
     }
@@ -260,36 +268,63 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_device_that_cannot_be_read_is_unknown() {
-        let policy = rules(Some(Action::Lock), vec![]);
-        let unreadable = Unreadable {
-            slot: "x".into(),
-            place: "x".into(),
-            vendor: None,
-            product: None,
-            why: "w".into(),
-        };
-        for kind in [Kind::Unreadable, Kind::PluggedGone] {
-            let event = Event {
-                kind,
-                subject: Subject::Unread(unreadable.clone()),
-                via: Via::Notice,
-                at: SystemTime::now(),
-            };
-            assert_eq!(
-                policy.decide(&known(), &event).unwrap().reason,
-                Reason::CannotRead
-            );
-        }
-        let quiet = Event {
-            kind: Kind::UnreadableGone,
-            subject: Subject::Unread(unreadable),
+    fn unread_event(kind: Kind, slot: &str) -> Event {
+        Event {
+            kind,
+            subject: Subject::Unread(Unreadable {
+                slot: slot.into(),
+                place: slot.into(),
+                vendor: Some(1),
+                product: Some(2),
+                why: "w".into(),
+            }),
             via: Via::Notice,
             at: SystemTime::now(),
-        };
-        assert_eq!(policy.decide(&known(), &quiet), None);
-        assert_eq!(rules(None, vec![]).decide(&known(), &quiet), None);
+        }
+    }
+
+    #[test]
+    fn a_device_that_stays_unreadable_is_unknown_and_locks_but_never_switches_off() {
+        for action in [Action::Lock, Action::Off] {
+            let policy = rules(Some(action), vec![]);
+            let verdict = policy
+                .decide(&known(), &unread_event(Kind::Unreadable, "1-1"))
+                .unwrap();
+            assert_eq!(
+                (verdict.action, verdict.reason),
+                (Action::Lock, Reason::CannotRead)
+            );
+        }
+        assert_eq!(
+            rules(None, vec![]).decide(&known(), &unread_event(Kind::Unreadable, "1-1")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_device_seen_too_shortly_to_read_never_calls_for_anything() {
+        let policy = rules(Some(Action::Off), vec![]);
+        assert_eq!(
+            policy.decide(&known(), &unread_event(Kind::PluggedGone, "1-1")),
+            None
+        );
+        assert_eq!(
+            policy.decide(&known(), &unread_event(Kind::UnreadableGone, "1-1")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_controller_by_its_name_never_calls_for_anything() {
+        let policy = rules(Some(Action::Lock), vec![]);
+        for kind in [Kind::Unreadable, Kind::PluggedGone] {
+            assert_eq!(policy.decide(&known(), &unread_event(kind, "usb5")), None);
+        }
+        assert!(
+            policy
+                .decide(&known(), &unread_event(Kind::Unreadable, "usb5-1"))
+                .is_some()
+        );
     }
 
     #[test]

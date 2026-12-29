@@ -87,6 +87,24 @@ impl Settings {
         Ok(settings)
     }
 
+    /// Reads the settings for a program that acts on them: they hold the commands that are run,
+    /// so nobody else may be able to write to the file.
+    pub fn load_to_act(path: &Path) -> Result<Self, Error> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(meta) = std::fs::metadata(path)
+                && meta.mode() & 0o022 != 0
+            {
+                return Err(Error::File {
+                    path: path.to_path_buf(),
+                    message: "others can write to this file, and could name a command to run in it: remove that right (chmod 600)".into(),
+                });
+            }
+        }
+        Self::load(path)
+    }
+
     pub fn save(&self, path: &Path) -> Result<(), Error> {
         let text = serde_json::to_vec_pretty(self).map_err(|error| Error::File {
             path: path.to_path_buf(),
@@ -121,59 +139,6 @@ impl Settings {
     /// When the user confirmed it.
     pub fn confirmed(&self) -> Option<u64> {
         self.off.confirmed
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PauseFile {
-    until: u64,
-}
-
-fn seconds(time: SystemTime) -> u64 {
-    time.duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs())
-}
-
-/// Whether there is a pause now. A pause file that cannot be read is no pause: the
-/// safe side is to act.
-pub fn paused(path: &Path, now: SystemTime) -> bool {
-    until(path).is_some_and(|until| until > now)
-}
-
-/// When the pause ends, if there is one that has not ended.
-pub fn until(path: &Path) -> Option<SystemTime> {
-    let bytes = read_limited(path, 1024).ok().flatten()?;
-    let file: PauseFile = serde_json::from_slice(&bytes).ok()?;
-    let end = UNIX_EPOCH + Duration::from_secs(file.until);
-    // A pause further away than the longest one is not one that this program wrote.
-    (end <= SystemTime::now() + MAX_PAUSE + Duration::from_secs(60)).then_some(end)
-}
-
-pub fn pause(path: &Path, length: Duration, now: SystemTime) -> Result<SystemTime, Error> {
-    let end = now + length;
-    let text = serde_json::to_vec(&PauseFile {
-        until: seconds(end),
-    })
-    .map_err(|error| Error::File {
-        path: path.to_path_buf(),
-        message: error.to_string(),
-    })?;
-    write_private(path, &text).map_err(|error| Error::File {
-        path: path.to_path_buf(),
-        message: error.to_string(),
-    })?;
-    Ok(end)
-}
-
-pub fn end_pause(path: &Path) -> Result<(), Error> {
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(Error::File {
-            path: path.to_path_buf(),
-            message: error.to_string(),
-        }),
     }
 }
 
@@ -225,6 +190,26 @@ mod tests {
         assert!(!Settings::load(&path).unwrap().off_allowed());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn settings_that_others_can_write_are_not_used_to_act() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        std::fs::write(&path, "{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(
+            Settings::load_to_act(&path)
+                .unwrap_err()
+                .to_string()
+                .contains("others can write")
+        );
+        assert!(Settings::load(&path).is_ok());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(Settings::load_to_act(&path).is_ok());
+        assert!(Settings::load_to_act(&directory.path().join("none.json")).is_ok());
+    }
+
     #[test]
     fn refuses_settings_that_are_not_settings() {
         let directory = tempfile::tempdir().unwrap();
@@ -248,44 +233,6 @@ mod tests {
         }
         std::fs::write(&path, r#"{"commands":{"lock":[["a","b"]],"off":[]}}"#).unwrap();
         assert_eq!(Settings::load(&path).unwrap().commands.lock, [["a", "b"]]);
-    }
-
-    #[test]
-    fn a_pause_has_an_end() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("pause.json");
-        let now = SystemTime::now();
-        assert!(!paused(&path, now));
-        let end = pause(&path, Duration::from_secs(600), now).unwrap();
-        assert!(paused(&path, now));
-        assert!(paused(&path, now + Duration::from_secs(500)));
-        assert!(!paused(&path, now + Duration::from_secs(601)));
-        assert!(until(&path).is_some());
-        assert!(end > now);
-        end_pause(&path).unwrap();
-        end_pause(&path).unwrap();
-        assert!(!paused(&path, now));
-        assert!(until(&path).is_none());
-    }
-
-    #[test]
-    fn a_pause_file_that_is_wrong_is_no_pause() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("pause.json");
-        let far = format!(
-            r#"{{"until":{}}}"#,
-            seconds(SystemTime::now()) + 10 * 24 * 3600
-        );
-        for text in [
-            "",
-            "x",
-            r#"{"until":"never"}"#,
-            r#"{"until":1,"x":2}"#,
-            &far,
-        ] {
-            std::fs::write(&path, text).unwrap();
-            assert!(!paused(&path, SystemTime::now()), "{text}");
-        }
     }
 
     #[test]

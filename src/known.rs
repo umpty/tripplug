@@ -177,6 +177,17 @@ impl Known {
     /// doubt: it has a serial number, it was learned once and not as one of several equal
     /// devices, and exactly one device with that identity is plugged in now.
     pub fn cord_problem(&self, cord: &Identity, present: &[Device]) -> Option<String> {
+        self.cord_problem_for(cord, present, true)
+    }
+
+    /// Like `cord_problem`. A cord that is not plugged in yet is no problem when it need not
+    /// be: a service starts with the computer, and arms the cord when it is seen.
+    pub fn cord_problem_for(
+        &self,
+        cord: &Identity,
+        present: &[Device],
+        must_be_plugged: bool,
+    ) -> Option<String> {
         let shown = escape(&cord.to_string());
         if cord.serial.is_none() {
             return Some(format!(
@@ -200,6 +211,7 @@ impl Known {
             .count()
         {
             1 => None,
+            0 if !must_be_plugged => None,
             0 => Some(format!(
                 "{shown} is not plugged in, so there is nothing to wear yet"
             )),

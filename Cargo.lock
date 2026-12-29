@@ -452,6 +452,7 @@ dependencies = [
  "clap_complete",
  "clap_mangen",
  "futures-lite",
+ "getrandom",
  "nusb",
  "rustix",
  "serde",

@@ -7,11 +7,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use clap::{Args, CommandFactory, Parser, Subcommand};
 
 use crate::action::{FORBID, SystemActor};
+use crate::control::{self, Request, Response, Server};
 use crate::device::{Device, Identity, escape};
 use crate::error::Error;
 use crate::known::Known;
@@ -20,11 +21,12 @@ use crate::paths;
 use crate::policy::{Action, Cord, Rules, Safety};
 use crate::probe;
 use crate::report::{
-    Format, device_json, device_line, json_line, time, unreadable_json, unreadable_line,
+    Format, device_json, device_line, json_line, unreadable_json, unreadable_line,
 };
 use crate::run::{self, Actor, Alone, Around, Failure, Settings as RunSettings, Sink};
+use crate::service::{self, Manager};
 use crate::settings::{self, Settings};
-use crate::state::{BEAT, Health, Log, State};
+use crate::state::Log;
 use crate::system::{self, System};
 
 const WRONG_USAGE: u8 = 2;
@@ -181,6 +183,9 @@ enum Command {
     Pause(PauseArgs),
     /// Allow on to switch the computer off, and confirm it once
     AllowOff(AllowArgs),
+    /// Start on when you sign in, as a service of your own
+    #[command(subcommand)]
+    Service(ServiceCommand),
     /// Print a completion script
     Completions { shell: clap_complete::Shell },
     /// Print the manual page
@@ -258,6 +263,34 @@ struct ActArgs {
     /// The settings
     #[arg(long, value_name = "FILE")]
     settings: Option<PathBuf>,
+    /// Run as a service: a cord that is not plugged in yet is not armed, and is armed when
+    /// it is seen
+    #[arg(long)]
+    service: bool,
+}
+
+#[derive(Subcommand)]
+enum ServiceCommand {
+    /// Write the service and start it
+    Install(InstallArgs),
+    /// Stop the service and remove what install wrote
+    Remove(RemoveArgs),
+}
+
+#[derive(Args)]
+struct InstallArgs {
+    #[command(flatten)]
+    act: ActArgs,
+    /// Show what would be written and run, and do nothing
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Args)]
+struct RemoveArgs {
+    /// Show what would be removed and run, and do nothing
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Args)]
@@ -355,6 +388,8 @@ pub fn main() -> ExitCode {
         Command::Watch(args) => run_watch(&args),
         Command::Test(args) => run_act(&args, false),
         Command::On(args) => run_act(&args, true),
+        Command::Service(ServiceCommand::Install(args)) => run_service_install(&args),
+        Command::Service(ServiceCommand::Remove(args)) => run_service_remove(&args),
         Command::Status(args) => run_status(&args),
         Command::Pause(args) => run_pause(&args),
         Command::AllowOff(args) => run_allow_off(&args),
@@ -489,6 +524,9 @@ fn run_learn(args: &LearnArgs) -> Result<ExitCode, Failure> {
     out.flush()?;
     drop(out);
     learned_notes(&known, old.as_ref(), added, &devices, &readings, &path);
+    if tell_on_to_read_again().is_some() {
+        say(&"the on that runs reads the new list");
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -544,13 +582,14 @@ fn learned_notes(
     }
 }
 
-/// A line that never waits: it goes to a thread that writes, and a line that does not fit
-/// is dropped and counted.
+/// A line that never waits: it goes to threads that write, one for the output and one for the
+/// log, and a line that does not fit is dropped and counted. A reader that does not read, and a
+/// disk that hangs, hold up nothing.
 struct Pipe {
     sender: SyncSender<String>,
     closed: Arc<AtomicBool>,
     dropped: usize,
-    log: Option<Log>,
+    log: Option<SyncSender<(SystemTime, String)>>,
 }
 
 impl Pipe {
@@ -567,6 +606,17 @@ impl Pipe {
                     flag.store(true, Ordering::Relaxed);
                 }
             }
+        });
+        let log = log.map(|mut log| {
+            let (sender, receiver) = mpsc::sync_channel::<(SystemTime, String)>(QUEUE);
+            thread::spawn(move || {
+                for (at, line) in receiver {
+                    if let Some(problem) = log.line(&line, at) {
+                        complain(&problem);
+                    }
+                }
+            });
+            sender
         });
         Self {
             sender,
@@ -586,10 +636,8 @@ impl Pipe {
 
 impl Sink for Pipe {
     fn line(&mut self, text: &str) {
-        if let Some(log) = &mut self.log
-            && let Some(problem) = log.line(text, SystemTime::now())
-        {
-            complain(&problem);
+        if let Some(log) = &self.log {
+            let _ = log.try_send((SystemTime::now(), text.to_string()));
         }
         if self.dropped > 0 {
             let note = format!(
@@ -624,6 +672,7 @@ fn run_watch(args: &WatchArgs) -> Result<ExitCode, Failure> {
         rules: None,
         safety: safety(&Settings::default()),
         duration: args.timing.duration.map(Duration::from_secs),
+        summary: Vec::new(),
     };
     let mut pipe = Pipe::start(None);
     run::watch(
@@ -653,31 +702,74 @@ fn safety(settings: &Settings) -> Safety {
     }
 }
 
-struct Beat {
-    state: State,
-    state_path: PathBuf,
-    pause_path: PathBuf,
-    last: Instant,
-    told: bool,
+/// What is around `on` while it runs: where `status` and `pause` reach it, and the files
+/// that may change under it. The settings are read again for each switch off, and the list
+/// when it changed or when `learn` says so.
+struct Live {
+    server: Option<Server>,
+    settings_path: PathBuf,
+    known_path: PathBuf,
+    stamp: Option<(SystemTime, u64)>,
 }
 
-impl Around for Beat {
-    fn paused(&mut self) -> bool {
-        settings::paused(&self.pause_path, SystemTime::now())
+fn stamp_of(path: &std::path::Path) -> Option<(SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+impl Live {
+    fn new(server: Option<Server>, settings_path: PathBuf, known_path: PathBuf) -> Self {
+        let stamp = stamp_of(&known_path);
+        Self {
+            server,
+            settings_path,
+            known_path,
+            stamp,
+        }
     }
 
-    fn alive(&mut self, seen: SystemTime, blind: bool) {
-        if self.last.elapsed() < BEAT {
-            return;
+    fn end(self) {
+        if let Some(server) = self.server {
+            server.end();
         }
-        self.last = Instant::now();
-        self.state.mark(seen, blind);
-        if let Err(error) = self.state.save(&self.state_path)
-            && !self.told
-        {
-            self.told = true;
-            complain(&format!("status cannot be told that this runs: {error}"));
+    }
+}
+
+impl Around for Live {
+    fn serve(&mut self, handle: &mut dyn FnMut(Request) -> Response) {
+        let mut reload = false;
+        let settings_path = &self.settings_path;
+        if let Some(server) = &self.server {
+            server.poll(&mut |request| {
+                reload |= request == Request::Reload;
+                let mut response = handle(request);
+                if let Response::Status(snapshot) = &mut response {
+                    // What the settings say now, not what they said at the start.
+                    snapshot.off_allowed = Settings::load_to_act(settings_path)
+                        .is_ok_and(|settings| settings.off_allowed());
+                }
+                response
+            });
         }
+        if reload {
+            self.stamp = None;
+        }
+    }
+
+    fn off_allowed(&mut self) -> Option<bool> {
+        Some(
+            Settings::load_to_act(&self.settings_path).is_ok_and(|settings| settings.off_allowed()),
+        )
+    }
+
+    fn refresh(&mut self) -> Option<Known> {
+        let now = stamp_of(&self.known_path);
+        if now == self.stamp {
+            return None;
+        }
+        let known = Known::load_to_act(&self.known_path).ok()?;
+        self.stamp = now;
+        Some(known)
     }
 }
 
@@ -686,25 +778,35 @@ struct Armed {
     rules: Rules,
     known: Known,
     settings: Settings,
+    settings_path: PathBuf,
     monitor: Monitor<System, SystemClock>,
     readings: Vec<Reading>,
     known_path: PathBuf,
 }
 
-fn arm(args: &ActArgs) -> Result<Armed, Error> {
+/// The checks that need no look at the devices.
+fn check_start(args: &ActArgs) -> Result<(Rules, Known, PathBuf, Settings, PathBuf), Error> {
     let rules = args.rules()?;
     let known_path = known_path(args.shared.known.as_ref())?;
     let known = Known::load_to_act(&known_path)?;
-    let settings = Settings::load(&file(args.settings.as_ref(), true, "settings.json")?)?;
+    let settings_path = file(args.settings.as_ref(), true, "settings.json")?;
+    let settings = Settings::load_to_act(&settings_path)?;
     if rules.wants_off() && !settings.off_allowed() {
         return Err(Error::Refused(
             "switching off is not allowed in the settings. Use lock, or run tripplug allow-off and confirm it once".into(),
         ));
     }
+    Ok((rules, known, known_path, settings, settings_path))
+}
+
+fn arm(args: &ActArgs) -> Result<Armed, Error> {
+    let (rules, known, known_path, settings, settings_path) = check_start(args)?;
+    let actor = SystemActor::new(&settings.commands, std::env::var_os(FORBID).is_some());
+    actor.check().map_err(Error::Refused)?;
     let (monitor, readings) = start(&args.timing)?;
     let present = devices_of(&readings);
     for cord in &rules.cords {
-        if let Some(problem) = known.cord_problem(&cord.device, &present) {
+        if let Some(problem) = known.cord_problem_for(&cord.device, &present, !args.service) {
             return Err(Error::Refused(format!(
                 "the cord cannot be used: {problem}"
             )));
@@ -714,6 +816,7 @@ fn arm(args: &ActArgs) -> Result<Armed, Error> {
         rules,
         known,
         settings,
+        settings_path,
         monitor,
         readings,
         known_path,
@@ -767,12 +870,23 @@ fn announce(
     for line in describe_rules(rules, Some(actor)) {
         say(&format!("when {line}"));
     }
+    for cord in &rules.cords {
+        if !present.iter().any(|device| device.identity == cord.device) {
+            say(&format!(
+                "the cord {} is not plugged in: it is not armed until it is seen",
+                cord.device
+            ));
+        }
+    }
     if rules.wants_off() {
         say(&format!(
-            "switching off waits {} s after the start and after waking up (it locks then), and {} s before it happens",
+            "switching off waits {} s after the start and after waking up (it locks then), and {} s before it happens, and it locks at once",
             HOLDOFF.as_secs(),
             GRACE.as_secs()
         ));
+        if cfg!(target_os = "macos") && !is_root() {
+            say(&"switching off needs root on macOS: for this account it will lock instead");
+        }
     }
     let unknown_here = readings
         .iter()
@@ -780,7 +894,7 @@ fn announce(
             Reading::Read(device) => {
                 device.role == crate::device::Role::Device && !known.knows(device)
             }
-            Reading::Unread(_) => true,
+            Reading::Unread(unreadable) => !crate::device::is_controller_place(&unreadable.slot),
         })
         .count();
     if unknown_here > 0 {
@@ -797,11 +911,22 @@ fn announce(
     }
 }
 
+#[cfg(unix)]
+fn is_root() -> bool {
+    rustix::process::geteuid().is_root()
+}
+
+#[cfg(not(unix))]
+fn is_root() -> bool {
+    false
+}
+
 fn run_act(args: &ActArgs, acting: bool) -> Result<ExitCode, Failure> {
     let Armed {
         rules,
         known,
         settings,
+        settings_path,
         mut monitor,
         readings,
         known_path,
@@ -810,20 +935,7 @@ fn run_act(args: &ActArgs, acting: bool) -> Result<ExitCode, Failure> {
     let mut actor = SystemActor::new(&settings.commands, forbid);
     announce(acting, &rules, &known, &known_path, &readings, &actor);
     let state_dir = paths::directory(false, env);
-    let mut beat = state_dir.as_ref().map(|directory| Beat {
-        state: State::new(
-            describe_rules(&rules, None).join("; "),
-            Duration::from_secs(args.timing.rescan),
-            SystemTime::now(),
-        ),
-        state_path: directory.join("state.json"),
-        pause_path: directory.join("pause.json"),
-        last: Instant::now()
-            .checked_sub(BEAT)
-            .unwrap_or_else(Instant::now),
-        told: false,
-    });
-    let log = (acting)
+    let log = acting
         .then(|| {
             state_dir
                 .as_ref()
@@ -833,6 +945,17 @@ fn run_act(args: &ActArgs, acting: bool) -> Result<ExitCode, Failure> {
     if acting && log.is_none() {
         say(&"there is no place for the log: set HOME");
     }
+    let server = match (acting, &state_dir) {
+        (true, Some(directory)) => Some(Server::start(directory.join("control.json")).map_err(
+            |why| {
+                Error::Refused(format!(
+                    "status and pause could not be given a place to reach it: {why}"
+                ))
+            },
+        )?),
+        _ => None,
+    };
+    let mut live = Live::new(server, settings_path, known_path);
     let mut pipe = Pipe::start(log);
     if acting {
         pipe.line(&format!("started, pid {}", std::process::id()));
@@ -843,98 +966,146 @@ fn run_act(args: &ActArgs, acting: bool) -> Result<ExitCode, Failure> {
         rules: Some(&rules),
         safety: safety(&settings),
         duration: args.timing.duration.map(Duration::from_secs),
+        summary: describe_rules(&rules, None),
     };
     let actor_ref: Option<&mut dyn Actor> = if acting { Some(&mut actor) } else { None };
-    let mut alone = Alone;
-    let around: &mut dyn Around = match beat.as_mut() {
-        Some(beat) => beat,
-        None => &mut alone,
-    };
-    run::watch(
+    let result = run::watch(
         &mut monitor,
         &readings,
         &run_settings,
         actor_ref,
         &mut pipe,
-        around,
-    )?;
+        &mut live,
+    );
+    live.end();
+    result?;
     Ok(ExitCode::SUCCESS)
 }
 
+fn state_directory() -> Result<PathBuf, Error> {
+    paths::directory(false, env)
+        .ok_or_else(|| Error::Usage("there is no place for the state: set HOME".into()))
+}
+
+/// Tells a running `on`, if one answers, that the files changed.
+fn tell_on_to_read_again() -> Option<String> {
+    let directory = paths::directory(false, env)?;
+    match control::ask(&directory.join("control.json"), Request::Reload) {
+        Ok(Response::Done(text)) => Some(text),
+        _ => None,
+    }
+}
+
+/// What `status` exits with: guarding or triggered 0, not guarding 1, paused 3.
+fn status_code(phase: &str) -> u8 {
+    match phase {
+        "guarding" | "triggered" => 0,
+        "paused" => 3,
+        _ => 1,
+    }
+}
+
 fn run_status(args: &StatusArgs) -> Result<ExitCode, Failure> {
-    let directory = paths::directory(false, env)
-        .ok_or_else(|| Error::Usage("there is no place for the state: set HOME".into()))?;
-    let state = State::load(&directory.join("state.json"))?;
-    let now = SystemTime::now();
-    let (running, text, detail) = match &state {
-        None => (
-            false,
-            "not running: on has not been started on this computer".to_string(),
-            None,
-        ),
-        Some(state) => match state.health(now, crate::state::is_this_program) {
-            Health::Running => (true, "running".to_string(), Some(state)),
-            Health::Stuck(why) => (false, format!("not working: {why}"), Some(state)),
-            Health::NotRunning(why) => (false, format!("not running: {why}"), Some(state)),
-        },
+    let directory = state_directory()?;
+    let answer = control::ask(&directory.join("control.json"), Request::Status);
+    let (phase, snapshot) = match answer {
+        Ok(Response::Status(snapshot)) => (snapshot.phase.clone(), Some(snapshot)),
+        Ok(Response::Failed(why)) | Err(why) => {
+            return not_guarding(args, &why);
+        }
+        Ok(Response::Done(_)) => {
+            return not_guarding(args, "it gave an answer that is not a status");
+        }
     };
-    let pause = settings::until(&directory.join("pause.json")).filter(|until| *until > now);
+    let code = status_code(&phase);
+    let mut out = io::stdout().lock();
     if args.json {
         let value = serde_json::json!({
-            "running": running,
-            "status": text,
-            "pid": detail.map(|state| state.pid),
-            "seen_unix": detail.map(|state| state.seen),
-            "started_unix": detail.map(|state| state.started),
-            "rules": detail.map(|state| state.rules.clone()),
-            "paused_until": pause.map(time),
+            "guarding": code == 0,
+            "phase": phase,
+            "status": snapshot,
         });
-        writeln!(io::stdout(), "{}", json_line(&value))?;
-    } else {
-        let mut out = io::stdout().lock();
-        writeln!(out, "{text}")?;
-        if let Some(state) = detail {
-            let ago = now
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |since| since.as_secs())
-                .saturating_sub(state.seen);
+        writeln!(out, "{}", json_line(&value))?;
+    } else if let Some(snapshot) = snapshot {
+        writeln!(out, "{}", snapshot.phase)?;
+        writeln!(
+            out,
+            "pid {}, last saw the list of devices {}",
+            snapshot.pid, snapshot.seen
+        )?;
+        if let Some(seconds) = snapshot.blind_seconds {
             writeln!(
                 out,
-                "pid {}, last saw the list of devices {} s ago",
-                state.pid, ago
+                "it cannot read the list of devices, and has not for {seconds} s"
             )?;
-            writeln!(out, "guards: {}", state.rules)?;
         }
-        if let Some(until) = pause {
-            writeln!(out, "paused until {}", time(until))?;
+        for cord in &snapshot.cords {
+            if cord.armed {
+                writeln!(out, "the cord {} is there: armed", cord.id)?;
+            } else {
+                writeln!(
+                    out,
+                    "the cord {} is not armed: it is away, and arms when it is seen",
+                    cord.id
+                )?;
+            }
+        }
+        for rule in &snapshot.rules {
+            writeln!(out, "guards: {rule}")?;
+        }
+        writeln!(
+            out,
+            "switching off is {}allowed; {} known devices",
+            if snapshot.off_allowed { "" } else { "not " },
+            snapshot.known_entries
+        )?;
+        if let Some(seconds) = snapshot.off_in_seconds {
+            writeln!(out, "switching off in {seconds} s unless the cord is back")?;
+        }
+        if let Some(until) = &snapshot.paused_until {
+            writeln!(out, "paused until {until}")?;
+        }
+        for note in &snapshot.notes {
+            writeln!(out, "{note}")?;
         }
     }
-    Ok(if running {
-        ExitCode::SUCCESS
+    Ok(ExitCode::from(code))
+}
+
+fn not_guarding(args: &StatusArgs, why: &str) -> Result<ExitCode, Failure> {
+    let text = format!("not guarding: nothing answers ({why})");
+    if args.json {
+        let value = serde_json::json!({"guarding": false, "phase": "not guarding", "status": text});
+        writeln!(io::stdout(), "{}", json_line(&value))?;
     } else {
-        ExitCode::FAILURE
-    })
+        writeln!(io::stdout(), "{text}")?;
+    }
+    Ok(ExitCode::FAILURE)
 }
 
 fn run_pause(args: &PauseArgs) -> Result<ExitCode, Failure> {
-    let directory = paths::directory(false, env)
-        .ok_or_else(|| Error::Usage("there is no place for the state: set HOME".into()))?;
-    let path = directory.join("pause.json");
-    let now = SystemTime::now();
-    if args.end {
-        settings::end_pause(&path)?;
-        say(&"the pause is over");
+    let directory = state_directory()?;
+    let path = directory.join("control.json");
+    let request = if args.end {
+        Request::EndPause
     } else if let Some(length) = &args.length {
         let span = settings::parse_span(length).map_err(Error::Usage)?;
-        let end = settings::pause(&path, span, now)?;
-        say(&format!(
-            "paused until {}: on does nothing until then",
-            time(end)
-        ));
-    } else if let Some(until) = settings::until(&path).filter(|until| *until > now) {
-        say(&format!("paused until {}", time(until)));
+        Request::Pause(span.as_secs())
     } else {
-        say(&"not paused");
+        Request::Status
+    };
+    match control::ask(&path, request) {
+        Ok(Response::Done(text)) => say(&text),
+        Ok(Response::Status(snapshot)) => match snapshot.paused_until {
+            Some(until) => say(&format!("paused until {until}")),
+            None => say(&"not paused"),
+        },
+        Ok(Response::Failed(why)) | Err(why) => {
+            return Err(Error::Refused(format!(
+                "nothing was paused, because nothing that guards answers: {why}"
+            ))
+            .into());
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -950,7 +1121,12 @@ fn run_allow_off(args: &AllowArgs) -> Result<ExitCode, Failure> {
     if args.revoke {
         settings.forbid_off();
         settings.save(&path)?;
-        say(&"switching off is not allowed any more");
+        match tell_on_to_read_again() {
+            Some(_) => say(&"switching off is not allowed any more, also for the on that runs"),
+            None => say(
+                &"switching off is not allowed any more. No on answered: the next on that starts will not switch off either",
+            ),
+        }
         return Ok(ExitCode::SUCCESS);
     }
     if !args.yes {
@@ -976,10 +1152,128 @@ fn run_allow_off(args: &AllowArgs) -> Result<ExitCode, Failure> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// The directory that the file of the service goes under: the settings of the user for
+/// systemd, the home for launchd.
+fn service_base(manager: Manager) -> Result<PathBuf, Error> {
+    let home = || {
+        env("HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .ok_or_else(|| Error::Usage("there is no home: set HOME".into()))
+    };
+    match manager {
+        Manager::Launchd | Manager::Tasks => home(),
+        Manager::Systemd => match env("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+        {
+            Some(directory) => Ok(directory),
+            None => Ok(home()?.join(".config")),
+        },
+    }
+}
+
+#[cfg(unix)]
+fn user_id() -> u32 {
+    rustix::process::getuid().as_raw()
+}
+
+#[cfg(not(unix))]
+fn user_id() -> u32 {
+    0
+}
+
+fn run_service_install(args: &InstallArgs) -> Result<ExitCode, Failure> {
+    let act = &args.act;
+    let (rules, known, known_path, settings, settings_path) = check_start(act)?;
+    let actor = SystemActor::new(&settings.commands, std::env::var_os(FORBID).is_some());
+    actor.check().map_err(Error::Refused)?;
+    let present = system::list()?;
+    let present = devices_of(&present);
+    for cord in &rules.cords {
+        if let Some(problem) = known.cord_problem_for(&cord.device, &present, false) {
+            return Err(Error::Refused(format!("the cord cannot be used: {problem}")).into());
+        }
+    }
+    let exe = std::env::current_exe()
+        .map_err(|error| Error::Refused(format!("cannot tell where this program is: {error}")))?;
+    let mut arguments = vec![
+        "on".to_string(),
+        "--service".into(),
+        "--known".into(),
+        known_path.display().to_string(),
+        "--settings".into(),
+        settings_path.display().to_string(),
+        "--rescan".into(),
+        act.timing.rescan.to_string(),
+    ];
+    if let Some(unknown) = &act.unknown {
+        arguments.extend(["--unknown".to_string(), unknown.clone()]);
+    }
+    for pair in act.cord.chunks(2) {
+        arguments.extend(["--cord".to_string(), pair[0].clone(), pair[1].clone()]);
+    }
+    let manager = Manager::here();
+    let plan = service::install_plan(
+        manager,
+        &service_base(manager)?,
+        &exe,
+        &arguments,
+        user_id(),
+    );
+    let mut out = io::stdout().lock();
+    if args.dry_run {
+        if let Some(file) = &plan.file {
+            writeln!(out, "would write {}:\n{}", file.display(), plan.content)?;
+        }
+        for command in &plan.commands {
+            writeln!(out, "would run {}", command.join(" "))?;
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    for line in service::install(&plan, manager).map_err(Error::Refused)? {
+        writeln!(out, "{line}")?;
+    }
+    writeln!(
+        out,
+        "it runs as you, and starts when you sign in. Whoever is signed in as you can stop it or pause it: no password is asked. Look with tripplug status, remove it with tripplug service remove"
+    )?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_service_remove(args: &RemoveArgs) -> Result<ExitCode, Failure> {
+    let manager = Manager::here();
+    let plan = service::remove_plan(manager, &service_base(manager)?, user_id());
+    let mut out = io::stdout().lock();
+    if args.dry_run {
+        for command in &plan.commands {
+            writeln!(out, "would run {}", command.join(" "))?;
+        }
+        if let Some(file) = &plan.file {
+            writeln!(out, "would remove {}", file.display())?;
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    for line in service::remove(&plan).map_err(Error::Refused)? {
+        writeln!(out, "{line}")?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::monitor::fake::{FakeClock, Script, read};
+    use crate::monitor::{Notice, Source};
     use crate::settings::Commands;
+
+    #[test]
+    fn status_codes_by_phase() {
+        assert_eq!(status_code("guarding"), 0);
+        assert_eq!(status_code("triggered"), 0);
+        assert_eq!(status_code("paused"), 3);
+        assert_eq!(status_code("not guarding"), 1);
+    }
 
     fn act(unknown: Option<&str>, cord: &[&str]) -> ActArgs {
         ActArgs {
@@ -994,6 +1288,7 @@ mod tests {
             unknown: unknown.map(Into::into),
             cord: cord.iter().map(ToString::to_string).collect(),
             settings: None,
+            service: false,
         }
     }
 
@@ -1085,5 +1380,165 @@ mod tests {
         );
         let actor = SystemActor::new(&Commands::default(), true);
         assert!(describe_rules(&rules, Some(&actor))[0].contains("command: none"));
+    }
+
+    #[test]
+    fn the_settings_are_read_again_for_each_switch_off() {
+        let directory = tempfile::tempdir().unwrap();
+        let settings_path = directory.path().join("settings.json");
+        let mut live = Live::new(
+            None,
+            settings_path.clone(),
+            directory.path().join("known.json"),
+        );
+        assert_eq!(live.off_allowed(), Some(false), "no settings: not allowed");
+        let mut settings = Settings::default();
+        settings.allow_off(SystemTime::now());
+        settings.save(&settings_path).unwrap();
+        assert_eq!(live.off_allowed(), Some(true));
+        settings.forbid_off();
+        settings.save(&settings_path).unwrap();
+        assert_eq!(
+            live.off_allowed(),
+            Some(false),
+            "taken back, and the next switch off knows"
+        );
+        std::fs::write(&settings_path, "damaged").unwrap();
+        assert_eq!(
+            live.off_allowed(),
+            Some(false),
+            "a file that cannot be read does not allow it"
+        );
+    }
+
+    #[test]
+    fn the_list_is_read_again_when_it_changes_and_a_bad_one_is_not_taken() {
+        let directory = tempfile::tempdir().unwrap();
+        let known_path = directory.path().join("known.json");
+        let one = Known::from_devices(&[crate::device::tests::device("a", "1:2")]);
+        one.save(&known_path).unwrap();
+        let mut live = Live::new(
+            None,
+            directory.path().join("settings.json"),
+            known_path.clone(),
+        );
+        assert_eq!(live.refresh(), None, "nothing changed");
+        let two = Known::from_devices(&[
+            crate::device::tests::device("a", "1:2"),
+            crate::device::tests::device("b", "3:4"),
+        ]);
+        two.save(&known_path).unwrap();
+        assert_eq!(live.refresh(), Some(two));
+        assert_eq!(live.refresh(), None);
+        std::fs::write(&known_path, "damaged").unwrap();
+        assert_eq!(live.refresh(), None, "a damaged list is not taken");
+    }
+
+    /// Waits a little for real, so that a question from another thread can come.
+    struct Sleepy(Script);
+    impl Source for Sleepy {
+        fn look(&mut self) -> Result<Vec<Reading>, Error> {
+            self.0.look()
+        }
+        fn wait(&mut self, timeout: Duration) -> Result<Option<Notice>, Error> {
+            thread::sleep(Duration::from_millis(4));
+            self.0.wait(timeout)
+        }
+    }
+
+    #[test]
+    fn status_pause_and_the_action_work_through_the_real_loop_and_the_real_control() {
+        use crate::run::tests::{Lines, Log, Recorder};
+
+        let directory = tempfile::tempdir().unwrap();
+        let control_path = directory.path().join("control.json");
+        let clock = FakeClock::new();
+        let mut script = Script::new(&clock, vec![read("k", "1:2#mine")]);
+        script
+            .timeline
+            .push((Duration::from_secs(0), Ok(vec![read("k", "1:2#mine")])));
+        script.timeline.push((
+            Duration::from_secs(150),
+            Ok(vec![read("k", "1:2#mine"), read("s", "9:9#evil")]),
+        ));
+        script.notices.push_back((
+            Duration::from_secs(150),
+            Notice {
+                added: true,
+                slot: Some("s".into()),
+                vendor: None,
+                product: None,
+            },
+        ));
+        let known = Known::from_devices(&[crate::device::tests::device("k", "1:2#mine")]);
+        let rules = Rules {
+            unknown: Some(Action::Lock),
+            cords: vec![],
+        };
+        let (mut monitor, readings) =
+            Monitor::start(Sleepy(script), clock, Duration::from_secs(3600)).unwrap();
+        let server = Server::start(control_path.clone()).unwrap();
+        let mut live = Live::new(
+            Some(server),
+            directory.path().join("settings.json"),
+            directory.path().join("known.json"),
+        );
+        let client = {
+            let path = control_path.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(100));
+                let first = control::ask(&path, Request::Status).unwrap();
+                let paused = control::ask(&path, Request::Pause(3600)).unwrap();
+                let second = control::ask(&path, Request::Status).unwrap();
+                let ended = control::ask(&path, Request::EndPause).unwrap();
+                (first, paused, second, ended)
+            })
+        };
+        let settings = RunSettings {
+            format: Format::Text,
+            known: Some(&known),
+            rules: Some(&rules),
+            safety: safety(&Settings::default()),
+            duration: Some(Duration::from_secs(200)),
+            summary: describe_rules(&rules, None),
+        };
+        let log: Log = std::rc::Rc::default();
+        let mut sink = Lines(std::rc::Rc::clone(&log), false);
+        let mut recorder = Recorder {
+            log: std::rc::Rc::clone(&log),
+            fail: vec![],
+        };
+        let outcome = run::watch(
+            &mut monitor,
+            &readings,
+            &settings,
+            Some(&mut recorder),
+            &mut sink,
+            &mut live,
+        )
+        .unwrap();
+        live.end();
+        let (first, paused, second, ended) = client.join().unwrap();
+        let phase = |response: &Response| match response {
+            Response::Status(snapshot) => snapshot.phase.clone(),
+            other => format!("{other:?}"),
+        };
+        assert_eq!(phase(&first), "guarding");
+        assert!(matches!(paused, Response::Done(_)));
+        assert_eq!(phase(&second), "paused");
+        assert!(matches!(ended, Response::Done(_)));
+        assert_eq!(
+            outcome.done,
+            [Action::Lock],
+            "the stranger after the pause locked"
+        );
+        assert!(!control_path.exists(), "nothing answers after it ends");
+        if let Response::Status(snapshot) = first {
+            assert_eq!(
+                snapshot.rules,
+                ["a device that is not known, or cannot be read, appears: lock"]
+            );
+            assert_eq!(snapshot.pid, std::process::id());
+        }
     }
 }

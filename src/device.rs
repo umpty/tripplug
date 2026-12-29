@@ -206,6 +206,12 @@ pub fn kinds(classes: &[u8], role: Role) -> String {
     }
 }
 
+/// Whether a place is the root hub of a controller: the computer's own, named `usb1`, `usb2`.
+pub fn is_controller_place(slot: &str) -> bool {
+    slot.strip_prefix("usb")
+        .is_some_and(|bus| !bus.is_empty() && bus.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
 /// Cuts a text at the longest a device may carry, on a character.
 pub fn clip(text: impl AsRef<str>) -> String {
     text.as_ref().chars().take(MAX_TEXT).collect()
@@ -493,6 +499,16 @@ pub(crate) mod tests {
         assert_eq!(Role::Device.name(), "device");
         assert_eq!(Role::Hub.name(), "hub");
         assert_eq!(Role::Controller.name(), "controller");
+    }
+
+    #[test]
+    fn a_controller_is_known_by_the_name_of_its_place() {
+        for place in ["usb1", "usb12"] {
+            assert!(is_controller_place(place), "{place}");
+        }
+        for place in ["usb", "1-1", "usbx", "usb1-1", "xusb1", "", "usb 1", "USB1"] {
+            assert!(!is_controller_place(place), "{place}");
+        }
     }
 
     #[test]

@@ -35,7 +35,7 @@ fn nothing_starts_without_a_list_of_known_devices() {
     refused_alike(&home, &["--unknown", "lock"], "run tripplug learn first");
     home.write_known(&[]);
     refused_alike(&home, &["--unknown", "lock"], "is empty");
-    assert!(!home.state("state.json").exists());
+    assert!(!home.state("control.json").exists());
 }
 
 #[cfg(unix)]
@@ -108,16 +108,18 @@ fn on_with_a_good_list_says_what_it_does_and_what_is_not_safe_and_leaves_signs()
         "{}",
         run.stderr
     );
-    let state = fs::read_to_string(home.state("state.json")).unwrap();
-    assert!(state.contains("\"pid\""), "{state}");
     assert!(
         fs::read_to_string(home.state("tripplug.log"))
             .unwrap()
             .contains("started, pid")
     );
+    assert!(
+        !home.state("control.json").exists(),
+        "nothing answers after it ends"
+    );
     let status = home.run(&["status"]);
     assert_eq!(status.code, Some(1), "{}", status.stdout);
-    assert!(status.stdout.contains("not running"), "{}", status.stdout);
+    assert!(status.stdout.contains("not guarding"), "{}", status.stdout);
 }
 
 #[test]
@@ -171,44 +173,186 @@ fn the_settings_allow_off_and_say_what_waits() {
 }
 
 #[test]
-fn a_pause_has_an_end_and_status_says_so() {
+fn status_and_pause_reach_the_on_that_runs_and_say_what_is_true() {
     let home = Home::new();
-    assert!(home.run(&["pause"]).stderr.contains("not paused"));
-    let run = home.run(&["pause", "10m"]);
-    assert_eq!(run.code, Some(0), "{}", run.stderr);
-    assert!(run.stderr.contains("paused until"), "{}", run.stderr);
-    assert!(home.run(&["pause"]).stderr.contains("paused until"));
-    assert!(home.run(&["status"]).stdout.contains("paused until"));
+    home.write_known(&[ENTRY]);
+    let mut on = home.spawn_on(&["--unknown", "lock", "--for", "20"]);
+    let status = home.run(&["status"]);
+    assert_eq!(status.code, Some(0), "{}", status.stdout);
+    assert!(status.stdout.starts_with("guarding\n"), "{}", status.stdout);
+    assert!(
+        status.stdout.contains(&format!("pid {}", on.id())),
+        "{}",
+        status.stdout
+    );
+    let paused = home.run(&["pause", "10m"]);
+    assert_eq!(paused.code, Some(0), "{}", paused.stderr);
+    assert!(paused.stderr.contains("paused until"), "{}", paused.stderr);
+    let status = home.run(&["status"]);
+    assert_eq!(
+        status.code,
+        Some(3),
+        "paused is a state of its own: {}",
+        status.stdout
+    );
+    assert!(status.stdout.starts_with("paused\n"), "{}", status.stdout);
+    assert!(status.stdout.contains("paused until"), "{}", status.stdout);
+    let json = home.run(&["status", "--json"]);
+    let value: serde_json::Value = serde_json::from_str(json.stdout.trim()).unwrap();
+    assert_eq!(
+        (value["phase"].as_str(), value["guarding"].as_bool()),
+        (Some("paused"), Some(false))
+    );
+    assert_eq!(json.code, Some(3));
     assert!(home.run(&["pause", "--end"]).stderr.contains("over"));
+    assert_eq!(home.run(&["status"]).code, Some(0));
     assert!(home.run(&["pause"]).stderr.contains("not paused"));
+    on.kill().unwrap();
+    on.wait().unwrap();
+    let after = home.run(&["status"]);
+    assert_eq!(
+        after.code,
+        Some(1),
+        "a killed on does not answer: {}",
+        after.stdout
+    );
+    assert!(after.stdout.starts_with("not guarding"), "{}", after.stdout);
 }
 
 #[test]
-fn status_asks_the_system_and_says_what_it_found() {
+fn nothing_is_paused_when_nothing_answers() {
     let home = Home::new();
+    let run = home.run(&["pause", "10m"]);
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(run.stderr.contains("nothing was paused"), "{}", run.stderr);
     let none = home.run(&["status"]);
     assert_eq!(none.code, Some(1));
     assert!(
-        none.stdout.contains("not running: on has not been started"),
+        none.stdout.starts_with("not guarding: nothing answers"),
         "{}",
         none.stdout
     );
-    let state = home.state("state.json");
-    fs::create_dir_all(state.parent().unwrap()).unwrap();
-    let dead = u32::MAX - 1;
-    fs::write(
-        &state,
-        format!(r#"{{"pid":{dead},"started":1,"seen":1,"blind":false,"rescan":10,"rules":"x"}}"#),
-    )
-    .unwrap();
-    let gone = home.run(&["status", "--json"]);
-    assert_eq!(gone.code, Some(1), "{}", gone.stdout);
-    let value: serde_json::Value = serde_json::from_str(gone.stdout.trim()).unwrap();
-    assert_eq!(value["running"], false);
+}
+
+#[test]
+fn taking_back_the_permission_reaches_the_on_that_runs() {
+    let home = Home::new();
+    home.write_known(&[ENTRY]);
+    assert_eq!(home.run(&["allow-off", "--yes"]).code, Some(0));
+    let mut on = home.spawn_on(&["--unknown", "off", "--for", "20"]);
+    let before = home.run(&["status"]);
     assert!(
-        value["status"].as_str().unwrap().contains("no process"),
-        "{value}"
+        before.stdout.contains("switching off is allowed"),
+        "{}",
+        before.stdout
     );
-    fs::write(&state, "damaged").unwrap();
+    let revoked = home.run(&["allow-off", "--revoke"]);
+    assert_eq!(revoked.code, Some(0), "{}", revoked.stderr);
+    assert!(
+        revoked.stderr.contains("also for the on that runs"),
+        "{}",
+        revoked.stderr
+    );
+    let after = home.run(&["status"]);
+    assert!(
+        after.stdout.contains("switching off is not allowed"),
+        "{}",
+        after.stdout
+    );
+    on.kill().unwrap();
+    on.wait().unwrap();
+    let alone = home.run(&["allow-off", "--revoke"]);
+    assert!(alone.stderr.contains("No on answered"), "{}", alone.stderr);
+}
+
+#[test]
+fn a_status_that_cannot_be_trusted_is_never_taken_from_a_file() {
+    let home = Home::new();
+    let dir = home.state("control.json");
+    fs::create_dir_all(dir.parent().unwrap()).unwrap();
+    fs::write(&dir, r#"{"port":1,"token":"x"}"#).unwrap();
+    let run = home.run(&["status"]);
+    assert_eq!(run.code, Some(1), "{}", run.stdout);
+    assert!(run.stdout.starts_with("not guarding"), "{}", run.stdout);
+    fs::write(&dir, "damaged").unwrap();
     assert_eq!(home.run(&["status"]).code, Some(1));
+}
+
+#[test]
+fn the_service_is_planned_and_refused_like_on() {
+    let home = Home::new();
+    let run = home.run(&["service", "install", "--unknown", "lock", "--dry-run"]);
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(
+        run.stderr.contains("run tripplug learn first"),
+        "{}",
+        run.stderr
+    );
+    home.write_known(&[ENTRY]);
+    let run = home.run(&[
+        "service",
+        "install",
+        "--unknown",
+        "lock",
+        "--cord",
+        "1234:5678",
+        "lock",
+        "--dry-run",
+    ]);
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(run.stderr.contains("no serial number"), "{}", run.stderr);
+    let run = home.run(&[
+        "service",
+        "install",
+        "--unknown",
+        "lock",
+        "--cord",
+        "1234:5678#HOME-1",
+        "lock",
+        "--dry-run",
+    ]);
+    assert_eq!(
+        run.code,
+        Some(0),
+        "a cord that is not plugged in yet is not armed: {}",
+        run.stderr
+    );
+    assert!(run.stdout.contains("--service"), "{}", run.stdout);
+    assert!(run.stdout.contains("HOME-1"), "{}", run.stdout);
+    assert!(run.stdout.contains("would run"), "{}", run.stdout);
+    let remove = home.run(&["service", "remove", "--dry-run"]);
+    assert_eq!(remove.code, Some(0), "{}", remove.stderr);
+    assert!(remove.stdout.contains("would run"), "{}", remove.stdout);
+    assert!(
+        !home.path("cfg/systemd").exists() && !home.path("Library").exists(),
+        "a dry run writes nothing"
+    );
+}
+
+#[test]
+fn a_cord_that_is_not_plugged_in_is_waited_for_by_a_service_and_refused_by_on() {
+    let home = Home::new();
+    home.write_known(&[ENTRY]);
+    let refused = home.run(&["on", "--cord", "1234:5678#HOME-1", "lock", "--for", "1"]);
+    assert_eq!(refused.code, Some(1), "{}", refused.stderr);
+    assert!(
+        refused.stderr.contains("is not plugged in"),
+        "{}",
+        refused.stderr
+    );
+    let service = home.run(&[
+        "on",
+        "--service",
+        "--cord",
+        "1234:5678#HOME-1",
+        "lock",
+        "--for",
+        "1",
+    ]);
+    assert_eq!(service.code, Some(0), "{}", service.stderr);
+    assert!(
+        service.stderr.contains("it is not armed until it is seen"),
+        "{}",
+        service.stderr
+    );
 }

@@ -164,6 +164,15 @@ struct Ghost {
     since: Duration,
 }
 
+/// Whether the same device, by all it states, is in another place now: it was moved, and is
+/// not gone.
+fn moved(device: &Device, readings: &[Reading]) -> bool {
+    readings.iter().any(|reading| match reading {
+        Reading::Read(other) => other.identity == device.identity && other.slot != device.slot,
+        Reading::Unread(_) => false,
+    })
+}
+
 pub struct Monitor<S, C> {
     source: S,
     clock: C,
@@ -244,6 +253,11 @@ impl<S: Source, C: Clock> Monitor<S, C> {
         }
     }
 
+    /// A look at every place, now, for a decision that cannot wait for the next one.
+    pub fn recheck(&mut self) -> Result<Vec<Reading>, Error> {
+        self.source.look()
+    }
+
     /// The devices that are present now, not the ones that cannot be read.
     pub fn present_devices(&self) -> Vec<Device> {
         self.present
@@ -258,6 +272,11 @@ impl<S: Source, C: Clock> Monitor<S, C> {
     /// Time that passed awake since the start.
     pub fn elapsed(&self) -> Duration {
         self.clock.elapsed()
+    }
+
+    /// The clock on the wall.
+    pub fn wall(&self) -> SystemTime {
+        self.clock.wall()
     }
 
     /// When the clock last jumped ahead of the time awake, as after a sleep.
@@ -372,6 +391,7 @@ impl<S: Source, C: Clock> Monitor<S, C> {
                         self.push(Kind::PluggedGone, Subject::Unread(unreadable));
                     }
                     match self.present.remove(&slot) {
+                        Some(Reading::Read(device)) if moved(&device, readings) => {}
                         Some(Reading::Read(device)) => {
                             self.push(Kind::Unplugged, Subject::Device(device));
                         }
@@ -697,6 +717,38 @@ mod tests {
             "{:?}",
             source.looked_at
         );
+    }
+
+    #[test]
+    fn a_device_that_moves_to_another_place_is_not_gone() {
+        let clock = FakeClock::new();
+        let source =
+            Script::new(&clock, vec![read("a", "1:2#k")]).then(Ok(vec![read("b", "1:2#k")]));
+        let (seen, _) = run(&clock, source, 60);
+        let kinds: Vec<(Kind, String)> = seen
+            .iter()
+            .map(|event| (event.1, event.2.clone()))
+            .collect();
+        assert_eq!(kinds, [(Kind::Plugged, "b".to_string())]);
+    }
+
+    #[test]
+    fn a_device_that_is_gone_while_another_one_looks_like_it_only_in_part_is_gone() {
+        let clock = FakeClock::new();
+        let source =
+            Script::new(&clock, vec![read("a", "1:2#k")]).then(Ok(vec![read("b", "1:2#other")]));
+        let (seen, _) = run(&clock, source, 60);
+        let kinds: Vec<Kind> = seen.iter().map(|event| event.1).collect();
+        assert_eq!(kinds, [Kind::Plugged, Kind::Unplugged]);
+    }
+
+    #[test]
+    fn a_new_look_can_be_asked_for_at_any_time() {
+        let clock = FakeClock::new();
+        let source = Script::new(&clock, vec![read("a", "1:2")])
+            .then(Ok(vec![read("a", "1:2"), read("b", "3:4")]));
+        let (mut monitor, _) = Monitor::start(source, clock, Duration::from_secs(3600)).unwrap();
+        assert_eq!(monitor.recheck().unwrap().len(), 2);
     }
 
     #[test]

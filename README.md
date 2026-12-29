@@ -79,17 +79,28 @@ when the cord 046d:c52b#C2A04F11 goes: lock (command: loginctl lock-sessions, or
 not safe on this machine: no disk encryption was found: whoever takes the computer can read the disk without a password
 ```
 
-Run it as a service of the system, so that it starts with the computer. Ask whether it really runs, and when it last saw the list of devices:
+Start it when you sign in, as a service of your own, with the same rules:
+
+```sh
+tripplug service install --unknown lock --cord 046d:c52b#C2A04F11 lock
+```
+
+Ask the `on` that runs, not a file, what is true now:
 
 ```sh
 tripplug status
 ```
 
 ```
-running
-pid 4021, last saw the list of devices 3 s ago
-guards: a device that is not known, or cannot be read, appears: lock; the cord 046d:c52b#C2A04F11 goes: lock
+guarding
+pid 4021, last saw the list of devices 2026-12-29T12:00:01.234Z
+the cord 046d:c52b#C2A04F11 is there: armed
+guards: a device that is not known, or cannot be read, appears: lock
+guards: the cord 046d:c52b#C2A04F11 goes: lock
+switching off is not allowed; 2 known devices
 ```
+
+The first line is `guarding`, `triggered`, `paused` or `not guarding`. The exit code is 0 for guarding and triggered, 3 for paused and 1 for not guarding. Nothing that answers is `not guarding`.
 
 `--json` gives one object per line for a program. `--for SECONDS` ends `watch` and `test` after that time. `tripplug help list` and the other commands describe every option and field. `tripplug completions <shell>` prints a completion script and `tripplug man` the manual page.
 
@@ -104,14 +115,27 @@ guards: a device that is not known, or cannot be read, appears: lock; the cord 0
 
 ### What `on` does
 
-- **Lock is the default.** Switching off happens only when a rule says `off`, and only after `tripplug allow-off` was run and confirmed once (`--yes` in a script, `--revoke` takes it back). Without that `on` refuses to start.
-- **Off waits.** Never within 300 s after the start of `on` or after waking up (it locks then, and says why), and 10 s before it happens: a cord that is back, a stranger that is gone again, or a pause stops it. When switching off fails, it says so and locks.
-- **Pause.** `tripplug pause 10m` stops everything for that time, at most 12 hours. `tripplug pause --end` ends it.
+It is a state machine, written in `docs/brief.md` and tested as a table: **guarding**, **triggered**, **paused**, **not guarding**.
+
+- **Lock is the default, and it comes first.** A trigger locks at once, always. Switching off comes only after that, and only when a rule says `off` and `tripplug allow-off` was run and confirmed once (`--yes` in a script). It is read again just before: `allow-off --revoke` reaches the `on` that runs, and a switch off that was waiting does not happen.
+- **Off waits, and looks again.** Never within 300 s after the start of `on` or after waking up (it locks then, and says why). It waits 10 s, and just before it looks once more at every place for the cord: a cord that is plugged in anywhere stops it, and so does a pause or a stranger that is gone again. When switching off fails, it says so and locks.
+- **Triggered stays triggered** until the lock has worked. A lock that fails is said and tried again every 2 s. Another device, a wait or a pause does not make it forget, and a reason that is over takes away only itself: a cord that was pulled is still gone when a stranger comes and goes.
+- **A cord that moves** from one port to another is not gone: the same device, by all it states, in another place at the same look. On macOS a short loss in the same port is the same, because the place there is new each time.
+- **Paused** is a state of its own, in the first line of `status`, in JSON and in the exit code. `tripplug pause 10m` is told to the `on` that runs (at most 12 hours), and ends by the time awake or by the clock, whichever is first, so a clock that is set back cannot make it longer. A pause does not forget a trigger. What is plugged in during a pause and stays is named when it ends, and not acted on. Without an `on` that answers, `pause` says that nothing was paused.
+- **A cord that is away** is `not armed` in `status` until it is seen again. A service starts without it and arms it when it is seen; `on` itself refuses to start without it.
+- **A device seen for a moment** (it came and went before it could be read) is named, and never calls for anything by itself, also not when it has the vendor and product of a device of yours. A controller never does, by its name. A device that stays unreadable locks and never switches off.
+- **A hub** is what the system itself runs its driver of hubs on, in every function of the device (Linux), or a device of which every function is a hub (macOS, Windows). A device that says it is a hub and has a keyboard function is a device. An unknown real hub is only shown, never acted on: the devices behind it are.
 - **A look that fails** is tried again every second and named. It never counts as a device that is gone, and `on` goes on.
-- **The output never holds it up.** What a change calls for is done before a line about it is written, and a reader of the output that does not read, or that goes away, changes nothing. The lines also go to a log, `tripplug.log` in the directory of the state, which starts again at 1 MiB.
-- **status asks the system.** It reads what `on` left (its process, when it last read the list of devices), asks the system whether that process exists and is this program, and says `not running` or `not working` when it is not, or when `on` has not read the list for more than three times `--rescan` and 30 s, or cannot.
-- **What it runs.** Locking: `loginctl lock-sessions` (Linux), `pmset displaysleepnow` (macOS: it locks only when the password is asked at once), `rundll32.exe user32.dll,LockWorkStation` (Windows: from a service in session 0 it does not reach your session). Off: `systemctl poweroff` or `shutdown -h now`, `shutdown -h now`, `shutdown /s /t 0`. `settings.json` can name other commands, each a program and its arguments, for `lock` and `off`: they are tried in order until one works, and each is stopped after 20 s.
-- **Not safe on this machine.** `on` says at the start what it found: no disk encryption (Linux: no encrypted block device; macOS: FileVault off), and sleep that keeps the key of the disk in memory. It cannot tell this on Windows, and says so. A computer that is locked and takes the disk key into sleep can be read by someone who has the tools; encrypt the disk and let the computer hibernate instead of sleeping.
+- **The output never holds it up.** What a change calls for is done before a line about it is written, and a reader of the output that does not read, or that goes away, changes nothing. The lines go to a log, `tripplug.log` in the directory of the state, which starts again at 1 MiB, through a thread of its own.
+- **status asks the `on` that runs.** It answers over a port of this computer that only answers to a program that can read a file of the owner, and has no state file that can say it runs when it does not. `test` does not answer, and never makes `status` say anything.
+- **What it runs.** Locking, Linux: `loginctl --no-ask-password lock-session <your session>`, and after it ended well it asks the session whether it is locked (`LockedHint`); then `xdg-screensaver lock` and `gnome-screensaver-command --lock` if they exist. Never `lock-sessions`, which asks for the password of root. At the start it checks which of these exist for you, and refuses to start when none does. Each lock command has 2 s. macOS: `pmset displaysleepnow`, and at the start `sysadminctl -screenLock status` says whether the password is asked at once: when it is not, a lock is opened again without it, and `on` says so. Windows: `rundll32.exe user32.dll,LockWorkStation`, which locks the session of the user and does not work from a service of the system. Off: `systemctl poweroff` or `shutdown -h now`, `shutdown -h now` (needs root: `on` says that it will lock instead), `shutdown /s /t 0`; 20 s each. A program that holds a shutdown (a `block` inhibitor on Linux) makes switching off fail, and `on` then locks. `settings.json` can name other commands, each a program and its arguments, for `lock` and `off`; the file may not be writable by others.
+- **Not safe on this machine.** `on` says at the start what it found: no disk encryption (Linux: no encrypted block device; macOS: FileVault off), a password that is not asked at once after a lock (macOS), and sleep that keeps the key of the disk in memory. It cannot tell the first on Windows, and says so. A computer that is locked and takes the disk key into sleep can be read by someone who has the tools; encrypt the disk and let the computer hibernate instead of sleeping.
+
+### The service
+
+`tripplug service install` writes a service for **you, not for the system**, and starts it: a unit of systemd for the user (`~/.config/systemd/user/tripplug.service`), an agent of launchd (`~/Library/LaunchAgents/org.umpty.tripplug.plist`) or a task at sign in on Windows. It checks everything that `on` checks first, and `--dry-run` shows what it would write and run. `tripplug service remove` stops it and removes the file that install wrote. On Linux look with `journalctl --user -u tripplug`, and with `tripplug status` everywhere.
+
+It is a service of the user because a service of the system cannot lock the session of the user and cannot be reached by `status` and `pause` of the user. **Whoever is signed in as you can stop it, change it and pause it, and no password is asked**: also somebody at your open computer. It is restarted after a crash, never given up on, and a stranger that is plugged in while it is not running is named at its next start and not acted on.
 
 ### What does not trigger
 
@@ -139,13 +163,15 @@ A device can call itself anything. In text, control characters, characters that 
 
 `settings.json` next to the list: whether switching off is allowed (written by `allow-off`, with the time it was confirmed) and the commands for lock and off. A file with a field that is not known, a command that is empty or too long, or the wrong version stops `on` and is named. `--settings FILE` names another one.
 
-### Measured
+### What was tried, per system
 
-Linux, in a virtual machine of GitHub, with 50 plugs and unplugs of a device that exists only in the kernel (usbip, 127.0.0.1): the line appears a median of 401 ms and at most 437 ms after the plug begins, almost all of it the time the kernel needs to bring the device up. From the notice of udev, which `udevadm monitor` saw too, to the line takes a median of 21 ms and at most 25 ms: tripplug waits 30 ms so that a device is complete. An unplug takes a median of 296 ms and at most 300 ms, and 272 ms (at most 274 ms) after the notice, because two looks 250 ms apart have to agree that the device is gone. `tests/live/measure.sh` repeats it.
+Linux, in a virtual machine of GitHub, with 50 plugs and unplugs of a device that exists only in the kernel (usbip, 127.0.0.1): the line appears a median of 400 ms and at most 422 ms after the plug begins, almost all of it the time the kernel needs to bring the device up. After the kernel notice, which `udevadm monitor --kernel` saw too, a plug takes a median of 21 ms and an unplug 272 ms, because two looks 250 ms apart have to agree that the device is gone. `tests/live/measure.sh` repeats it.
 
-`on` was run with a recorder in place of the last step (the settings name a program that writes down what it was asked), on that same machine with real changes: it did nothing at the start, locked when the cord went and when an unknown device was plugged in, did nothing during a pause, and `status` said `running` and then `not running`. Locking and switching off were never really done by a test, here or in the tests of the repository.
+Also on that machine, `on` was run with a recorder in place of the last step: it did nothing at the start, locked when the cord went and when an unknown device was plugged in, and did nothing during a pause. `status` and `pause` were answered by the running `on`. The state machine, the choice of lock commands, the service files and the clock (sleep, wake, clock set back) are tested in the repository with stand-ins. Not tried: the lock commands on a real desktop session, a user service really installed, switching off for real, a real sleep and wake.
 
-On macOS and Windows this was never tried with a real device being plugged or unplugged. On macOS the version before `on` passed its tests in a virtual Mac (macOS 27.3), where `list` shows its two virtual devices with their names, and no device that the system has and the library could not read. This version builds and passes the lint on a Mac. `on` was never started on a Mac, and nothing there can be plugged in. On Windows `list`, `learn`, `watch` and `test` only run in tests of GitHub where no device is plugged in. What is read and how fast on those two systems is not known. On Windows a device that the system has and the library cannot read is not counted and not shown, and `watch` says so.
+macOS: the program builds and passes the lint. A virtual Mac was not available for this version, so `on`, `status` and the launchd agent were never run there, and nothing could be plugged in. The earlier version passed its tests in a virtual Mac, where `list` showed its two virtual devices.
+
+Windows: the tests of GitHub run `list`, `learn`, `watch` and `test` with no device plugged in. `on`, the scheduled task and a real device were never tried. A device that the system has and the library cannot read is not counted and not shown, and `watch` says so.
 
 ### Why it does not delete files
 

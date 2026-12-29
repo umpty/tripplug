@@ -55,6 +55,30 @@ impl Home {
         }
     }
 
+    /// Starts `on` and waits until it says where it can be reached. It ends by itself.
+    pub(crate) fn spawn_on(&self, arguments: &[&str]) -> std::process::Child {
+        assert!(
+            arguments.contains(&"--for"),
+            "a test runs on only with a limit of time"
+        );
+        let mut command = command(self.0.path(), &[&["on"][..], arguments].concat());
+        let mut child = command
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let control = self.state("control.json");
+        for _ in 0..200 {
+            if control.exists() {
+                return child;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        child.kill().ok();
+        child.wait().ok();
+        panic!("on did not say where it can be reached");
+    }
+
     pub(crate) fn run(&self, arguments: &[&str]) -> Run {
         assert!(
             !(arguments.first() == Some(&"on")
@@ -66,8 +90,9 @@ impl Home {
     }
 }
 
-pub(crate) fn run(home: &Path, arguments: &[&str]) -> Run {
-    let output = Command::new(BINARY)
+fn command(home: &Path, arguments: &[&str]) -> Command {
+    let mut command = Command::new(BINARY);
+    command
         .args(arguments)
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join("cfg"))
@@ -76,9 +101,12 @@ pub(crate) fn run(home: &Path, arguments: &[&str]) -> Run {
         .env("LOCALAPPDATA", home.join("state"))
         .env("TRIPPLUG_FORBID_SYSTEM_ACTIONS", "1")
         .env("COLUMNS", "80")
-        .current_dir(home)
-        .output()
-        .unwrap();
+        .current_dir(home);
+    command
+}
+
+pub(crate) fn run(home: &Path, arguments: &[&str]) -> Run {
+    let output = command(home, arguments).output().unwrap();
     Run {
         code: output.status.code(),
         stdout: String::from_utf8(output.stdout).unwrap(),

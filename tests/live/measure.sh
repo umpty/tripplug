@@ -33,8 +33,8 @@ waitfor() {
 
 # Phase 1: the changes, with the new look every hour so that only notices can show them.
 "$program" learn > /dev/null 2>&1
-# udevadm sees the same notices from the kernel, and shows how long tripplug needs for them.
-python3 -I "$here/stamp.py" stdbuf -oL udevadm monitor --udev --subsystem-match=usb --property > "$work/udev.txt" &
+# udevadm sees the same notices of the kernel, and shows how long tripplug needs for them.
+python3 -I "$here/stamp.py" stdbuf -oL udevadm monitor --kernel --subsystem-match=usb --property > "$work/udev.txt" &
 reference=$!
 "$program" watch --json --rescan 3600 > "$work/changes.json" 2> "$work/watch.err" &
 watcher=$!
@@ -83,14 +83,16 @@ assert min(plug) > 0 and min(unplug) > 0, "a line came before the change"
 reference = []
 for line in open(sys.argv[4]):
     parts = line.split()
-    if len(parts) >= 4 and parts[1] == "UDEV" and parts[3] in ("add", "remove") and ":" not in parts[4].rsplit("/", 1)[-1]:
-        reference.append((parts[3], int(parts[0])))
+    if len(parts) >= 5 and parts[1].startswith("KERNEL"):
+        for number, word in enumerate(parts[2:4], start=2):
+            if word in ("add", "remove") and ":" not in parts[number + 1].rsplit("/", 1)[-1]:
+                reference.append((word, int(parts[0])))
 assert len(reference) >= len(changes), (len(reference), len(changes))
 after_udev = [change["unix_micros"] - when for change, (_, when) in zip(changes, reference[-len(changes):])]
 for change, (action, _) in zip(changes, reference[-len(changes):]):
     assert (change["event"], action) in (("plugged", "add"), ("unplugged", "remove")), (change, action)
-show("tripplug after the udev notice, plug", after_udev[0::2])
-show("tripplug after the udev notice, unplug", after_udev[1::2])
+show("tripplug after the kernel notice, plug", after_udev[0::2])
+show("tripplug after the kernel notice, unplug", after_udev[1::2])
 
 limit = 2000.0
 assert worst < limit, f"slowest {worst} ms is over the {limit} ms budget"
@@ -226,7 +228,7 @@ watcher=$!
 sleep 2
 test ! -e "$work/actions.txt" || { echo "it acted at the start"; exit 1; }
 "$program" status > "$work/status.txt" || { cat "$work/status.txt"; exit 1; }
-grep -q "^running" "$work/status.txt"
+head -n 1 "$work/status.txt" | grep -qx "guarding"
 "$here/gadget.sh" unplug
 waitaction 1
 test "$(head -n 1 "$work/actions.txt")" = lock
@@ -244,8 +246,8 @@ kill -9 "$watcher"
 watcher=
 grep -q "started, pid" "$work/state/tripplug/tripplug.log"
 "$program" status > "$work/status.txt" && { echo "status says it runs, and it does not"; exit 1; }
-grep -q "^not running" "$work/status.txt"
-echo "on: the cord going locks (off is held back after the start), nothing at the start, a pause stops it, status tells the truth"
+head -n 1 "$work/status.txt" | grep -q "^not guarding"
+echo "on: the cord going locks (off is held back after the start), nothing at the start, a pause stops it, status asks the running on and says the truth"
 
 # An unknown device while it guards.
 printf '{"version":1,"devices":[{"vendor":4660,"product":22136,"serial":"HOME-1","name":null,"classes":[3],"hub":false,"copies":1}]}' > "$work/tripplug/known.json"

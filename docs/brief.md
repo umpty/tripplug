@@ -54,6 +54,27 @@ Rust: one binary for three systems, no runtime, and the notices of the system ar
 - What a change calls for is decided before any line about it is written. A reader of the output that does not read, or that goes away, does not hold anything up.
 - `learn` keeps the functions of a device, so a stick that comes back as a keyboard is not the known one.
 
+## The guard as a state machine
+
+The guard is in one of four phases. `src/guard.rs` holds the table, and its tests play it row by row.
+
+| Phase | Means | Goes to | When |
+|---|---|---|---|
+| not guarding | Nothing can fire: no unknown rule, and no cord that is armed | guarding | A cord is seen plugged in (armed) |
+| guarding | Watching, nothing called for an action | triggered | A rule fires: it locks at once, and a switch off waits for its time |
+| guarding | | paused | `pause` |
+| triggered | A reason is open: the lock is not confirmed yet, or a switch off waits | triggered | Another reason: it locks again at once. A reason that is over takes away only itself |
+| triggered | | triggered | A lock that failed is tried again every 2 s, for ever |
+| triggered | | guarding | The lock is confirmed and no switch off waits (or the cord is back, or a stranger is gone, or the switch off was decided against) |
+| triggered | | paused | `pause`: what waits is cancelled, the trigger is not forgotten |
+| paused | Nothing is done, nothing new is remembered | guarding or triggered | The pause ends, by the time awake or by the clock, whichever is first |
+
+- **Locks come first.** Every trigger locks at once. Switching off is a second step, after the wait, and happens only when: the settings allow it now (read again), it is not within 300 s after the start or after waking up (decided when it fires), the cord is plugged in nowhere (every place is looked at once more), and nothing paused it.
+- **Gone is two looks.** A device is gone when two looks 250 ms apart both miss it and the same device, by all it states, is not in another place. A look that fails is named and tried again; a device that cannot be read stays present.
+- **A device is known by all it stored**: vendor, product, serial number and functions. One seen for too short a time to read is unknown, named, and never calls for anything by itself. A controller is known by its name, a hub by what the system runs its driver of hubs on, and neither calls for anything.
+- **What answers is the truth.** `status` and `pause` ask the running `on` and nothing else. No answer is `not guarding`.
+- **The service is the user's.** It runs as the user who is signed in, so that it can lock that session and be reached. Whoever is signed in as that user can stop it.
+
 ## Non goals
 
 - Destroying files. On an SSD a deletion is not reliable, and one false alarm would cost the owner's own data. Disk encryption with the machine off protects better. The README says it.

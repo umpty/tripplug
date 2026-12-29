@@ -75,6 +75,25 @@ pub fn unsafe_things() -> Vec<String> {
             }
             _ => found.push("whether the disk is encrypted could not be found out".to_string()),
         }
+        match Command::new("/usr/sbin/sysadminctl")
+            .args(["-screenLock", "status"])
+            .output()
+        {
+            Ok(output) => {
+                let text = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                if parse_screenlock(&text) != Some(true) {
+                    found.push("the password is not asked at once after the screen is locked, so a lock is opened again without it: set it in System Settings, Lock Screen, Require password after screen saver begins or display is turned off".to_string());
+                }
+            }
+            Err(_) => found.push(
+                "whether a password is asked at once after a lock could not be found out"
+                    .to_string(),
+            ),
+        }
         if let Ok(output) = Command::new("/usr/bin/pmset").args(["-g"]).output()
             && let Some(mode) = parse_hibernatemode(&String::from_utf8_lossy(&output.stdout))
             && mode != 25
@@ -100,64 +119,25 @@ pub fn linux_encrypted(uuids: &[String]) -> bool {
     uuids.iter().any(|uuid| uuid.trim().starts_with("CRYPT-"))
 }
 
+/// Whether the password is asked at once after a lock, in the output of
+/// `sysadminctl -screenLock status`. `None` when it does not say.
+pub fn parse_screenlock(output: &str) -> Option<bool> {
+    let text = output.to_lowercase();
+    if text.contains("delay is immediate") {
+        Some(true)
+    } else if text.contains("screenlock is off") || text.contains("delay is") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 /// The hibernation mode in the output of `pmset -g`.
 pub fn parse_hibernatemode(output: &str) -> Option<u32> {
     output.lines().find_map(|line| {
         let mut words = line.split_whitespace();
         (words.next() == Some("hibernatemode")).then(|| words.next()?.parse().ok())?
     })
-}
-
-/// Whether the name of a process, with or without its path, is this program's.
-#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
-fn is_our_name(name: &str) -> bool {
-    let name = name.trim();
-    let file = name.rsplit(['/', '\\']).next().unwrap_or(name);
-    file.eq_ignore_ascii_case("tripplug") || file.eq_ignore_ascii_case("tripplug.exe")
-}
-
-/// Whether a line of the output of `tasklist` is the process of this program with this id.
-#[cfg(any(windows, test))]
-fn tasklist_has(output: &str, pid: u32) -> bool {
-    let id = pid.to_string();
-    output.lines().any(|line| {
-        let mut words = line.split_whitespace();
-        words.next().is_some_and(is_our_name) && words.next() == Some(id.as_str())
-    })
-}
-
-/// Whether a process with this id exists and is this program. `None` when that cannot
-/// be told.
-pub fn is_tripplug(pid: u32) -> Option<bool> {
-    #[cfg(target_os = "linux")]
-    {
-        match std::fs::read_to_string(format!("/proc/{pid}/comm")) {
-            Ok(name) => Some(is_our_name(&name)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
-            Err(_) => None,
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let output = Command::new("/bin/ps")
-            .args(["-p", &pid.to_string(), "-o", "comm="])
-            .output()
-            .ok()?;
-        Some(output.status.success() && is_our_name(&String::from_utf8_lossy(&output.stdout)))
-    }
-    #[cfg(windows)]
-    {
-        let output = Command::new("tasklist")
-            .args(["/NH", "/FI", &format!("PID eq {pid}")])
-            .output()
-            .ok()?;
-        Some(tasklist_has(&String::from_utf8_lossy(&output.stdout), pid))
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    {
-        let _ = pid;
-        None
-    }
 }
 
 #[cfg(test)]
@@ -192,49 +172,23 @@ mod tests {
     }
 
     #[test]
+    fn tells_whether_the_password_is_asked_at_once() {
+        assert_eq!(
+            parse_screenlock("2026 sysadminctl[1:2] screenLock delay is immediate"),
+            Some(true)
+        );
+        assert_eq!(
+            parse_screenlock("screenLock delay is 300 seconds"),
+            Some(false)
+        );
+        assert_eq!(parse_screenlock("screenLock is off"), Some(false));
+        assert_eq!(parse_screenlock("something else"), None);
+        assert_eq!(parse_screenlock(""), None);
+    }
+
+    #[test]
     fn asks_what_is_not_safe_without_failing() {
         let _ = unsafe_things();
-    }
-
-    #[test]
-    fn a_process_that_is_not_there_is_not_this_program() {
-        assert_ne!(is_tripplug(u32::MAX - 1), Some(true));
-        assert_ne!(is_tripplug(std::process::id()), Some(true));
-    }
-
-    #[test]
-    fn knows_the_name_of_this_program_and_no_other() {
-        for name in [
-            "tripplug",
-            "tripplug\n",
-            "/usr/local/bin/tripplug",
-            "C:\\bin\\Tripplug.exe",
-            "tripplug.exe",
-        ] {
-            assert!(is_our_name(name), "{name:?}");
-        }
-        for name in [
-            "tripplug-4f1c2",
-            "/x/deps/tripplug-4f1c2",
-            "tripplugger",
-            "notripplug",
-            "",
-            "/bin/tripplug/other",
-        ] {
-            assert!(!is_our_name(name), "{name:?}");
-        }
-    }
-
-    #[test]
-    fn finds_this_program_in_the_list_of_tasks() {
-        let output = "tripplug.exe                  4021 Services                   0     12,345 K\nother.exe 4022 Console 1 10 K\n";
-        assert!(tasklist_has(output, 4021));
-        assert!(!tasklist_has(output, 4022));
-        assert!(!tasklist_has(output, 402));
-        assert!(!tasklist_has(
-            "INFO: No tasks are running which match the specified criteria.",
-            4021
-        ));
     }
 
     #[test]

@@ -12,7 +12,7 @@ use rustix::net::{
     AddressFamily, RecvFlags, SocketFlags, SocketType, bind, recvfrom, socket_with, sockopt,
 };
 
-use super::uevent::{self, KERNEL_GROUP, UDEV_GROUP};
+use super::uevent::{self, KERNEL_GROUP};
 use crate::monitor::Notice;
 
 const BUFFER: usize = 8192;
@@ -29,7 +29,7 @@ pub(super) fn listen(sender: Sender<Notice>, alive: Arc<AtomicBool>) -> Result<(
     )
     .map_err(|error| format!("cannot open the socket of the kernel's notices: {error}"))?;
     let _ = sockopt::set_socket_recv_buffer_size(&fd, SOCKET_BUFFER);
-    bind(&fd, &SocketAddrNetlink::new(0, KERNEL_GROUP | UDEV_GROUP))
+    bind(&fd, &SocketAddrNetlink::new(0, KERNEL_GROUP))
         .map_err(|error| format!("cannot listen for the kernel's notices: {error}"))?;
     thread::Builder::new()
         .name("tripplug-notices".into())

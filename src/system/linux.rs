@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::Duration;
 
-use crate::device::{Device, Identity, Role, clip};
+use crate::device::{Device, Identity, Role, clip, is_controller_place};
 use crate::error::Error;
 use crate::monitor::{Notice, Reading, Source, Unreadable};
 
@@ -114,15 +114,23 @@ fn describe(
     let serial = text(dir, "serial")?;
     let manufacturer = text(dir, "manufacturer")?;
     let product_name = text(dir, "product")?;
-    let mut classes = interface_classes(dir, name)?;
+    let functions = interface_classes(dir, name)?;
+    let mut classes: Vec<u8> = functions.iter().map(|(class, _)| *class).collect();
     if class != 0 && class != 0xef {
         classes.push(class);
     }
     classes.sort_unstable();
     classes.dedup();
-    let role = if name.starts_with("usb") {
+    // What the system itself uses as one: the name of a root hub, and a hub that the system's
+    // own driver of hubs runs on every function of. What a device says about itself is not.
+    let is_hub = (class == 9 || class == 0)
+        && !functions.is_empty()
+        && functions
+            .iter()
+            .all(|(class, driver_is_hub)| *class == 9 && *driver_is_hub);
+    let role = if is_controller_place(name) {
         Role::Controller
-    } else if class == 9 {
+    } else if is_hub {
         Role::Hub
     } else {
         Role::Device
@@ -139,7 +147,8 @@ fn describe(
 }
 
 /// The classes of all interfaces. A device that is still being set up is not complete.
-fn interface_classes(dir: &Path, name: &str) -> Result<Vec<u8>, String> {
+/// Each with whether the driver of hubs of the system runs on it.
+fn interface_classes(dir: &Path, name: &str) -> Result<Vec<(u8, bool)>, String> {
     let wanted: usize = text(dir, "bNumInterfaces")?
         .ok_or("it is not configured yet, or the system holds it back")?
         .trim()
@@ -156,10 +165,11 @@ fn interface_classes(dir: &Path, name: &str) -> Result<Vec<u8>, String> {
         let entry = entry.map_err(|error| error.to_string())?;
         if entry.file_name().to_string_lossy().starts_with(&prefix) {
             found += 1;
-            classes.push(
-                u8::try_from(hex(&entry.path(), "bInterfaceClass")?)
-                    .map_err(|_| "bInterfaceClass is too large".to_string())?,
-            );
+            let class = u8::try_from(hex(&entry.path(), "bInterfaceClass")?)
+                .map_err(|_| "bInterfaceClass is too large".to_string())?;
+            let driver = fs::read_link(entry.path().join("driver"))
+                .is_ok_and(|target| target.file_name().is_some_and(|name| name == "hub"));
+            classes.push((class, driver));
         }
     }
     if found != wanted {
@@ -233,6 +243,13 @@ pub(super) mod tests {
             }
         }
 
+        /// The driver of hubs runs on this function of the device.
+        pub(in crate::system) fn hub_driver(&self, name: &str, number: usize) {
+            let interface = self.0.path().join(name).join(format!("{name}:1.{number}"));
+            std::os::unix::fs::symlink("../../../../bus/usb/drivers/hub", interface.join("driver"))
+                .unwrap();
+        }
+
         pub(in crate::system) fn read(&self) -> Vec<Reading> {
             read_all(self.0.path()).unwrap()
         }
@@ -273,6 +290,7 @@ pub(super) mod tests {
     fn a_hub_a_controller_and_the_class_of_the_device_itself() {
         let tree = Tree::new();
         tree.device("1-1", "1a40", "0101", &[("bDeviceClass", "09")], &["09"]);
+        tree.hub_driver("1-1", 0);
         tree.device(
             "usb5",
             "1d6b",
@@ -305,6 +323,68 @@ pub(super) mod tests {
                 ("usb5".to_string(), Role::Controller, vec![9]),
             ]
         );
+    }
+
+    #[test]
+    fn a_hub_is_what_the_system_runs_its_driver_of_hubs_on_and_not_what_a_device_says() {
+        let tree = Tree::new();
+        // says it is a hub, with a keyboard function as well
+        tree.device(
+            "1-1",
+            "1111",
+            "0001",
+            &[("bDeviceClass", "09")],
+            &["09", "03"],
+        );
+        tree.hub_driver("1-1", 0);
+        // says it is a hub, and nothing runs the driver of hubs on it
+        tree.device("1-2", "1111", "0002", &[("bDeviceClass", "09")], &["09"]);
+        // a hub of which only one of two functions has the driver
+        tree.device(
+            "1-3",
+            "1111",
+            "0003",
+            &[("bDeviceClass", "09")],
+            &["09", "09"],
+        );
+        tree.hub_driver("1-3", 0);
+        // a real hub
+        tree.device("1-4", "1111", "0004", &[("bDeviceClass", "09")], &["09"]);
+        tree.hub_driver("1-4", 0);
+        let roles: Vec<(String, Role)> = tree
+            .read()
+            .into_iter()
+            .filter_map(|reading| match reading {
+                Reading::Read(device) => Some((device.slot, device.role)),
+                Reading::Unread(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            roles,
+            [
+                ("1-1".to_string(), Role::Device),
+                ("1-2".to_string(), Role::Device),
+                ("1-3".to_string(), Role::Device),
+                ("1-4".to_string(), Role::Hub),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_root_hub_is_a_controller_by_its_name_whatever_it_says() {
+        let tree = Tree::new();
+        tree.device("usb3", "1d6b", "0002", &[("bDeviceClass", "00")], &["03"]);
+        tree.device("usbx", "1d6b", "0002", &[("bDeviceClass", "09")], &["09"]);
+        let roles: Vec<(String, Role)> = tree
+            .read()
+            .into_iter()
+            .filter_map(|reading| match reading {
+                Reading::Read(device) => Some((device.slot, device.role)),
+                Reading::Unread(_) => None,
+            })
+            .collect();
+        assert_eq!(roles[0], ("usb3".to_string(), Role::Controller));
+        assert_eq!(roles[1].1, Role::Device);
     }
 
     #[test]

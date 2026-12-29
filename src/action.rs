@@ -2,6 +2,8 @@
 //!
 //! Nothing here deletes, wipes or overwrites a file or the memory.
 
+use std::io::Read as _;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -9,8 +11,12 @@ use crate::policy::Action;
 use crate::run::Actor;
 use crate::settings::Commands;
 
-/// A command that has not ended after this long is stopped. It cannot hold the guard up.
+/// A command that locks has this long. It cannot hold the guard up, and the next one is tried.
+pub const LOCK_LIMIT: Duration = Duration::from_secs(2);
+/// A command that switches off has this long.
 pub const LIMIT: Duration = Duration::from_secs(20);
+/// After a command of logind that ended well, the session has this long to say it is locked.
+const LOCKED_WITHIN: Duration = Duration::from_millis(1500);
 
 /// Set in the environment of every test: the commands of the system are then refused.
 pub const FORBID: &str = "TRIPPLUG_FORBID_SYSTEM_ACTIONS";
@@ -18,8 +24,12 @@ pub const FORBID: &str = "TRIPPLUG_FORBID_SYSTEM_ACTIONS";
 type Argv = Vec<String>;
 
 pub struct SystemActor {
+    custom_lock: Vec<Argv>,
+    custom_off: Vec<Argv>,
+    /// What the system is told to lock with, found at the start.
     lock: Vec<Argv>,
-    off: Vec<Argv>,
+    /// The session that logind locks, to see that it is locked.
+    session: Option<String>,
     forbid_builtin: bool,
 }
 
@@ -29,36 +39,148 @@ fn words(list: &[&[&str]]) -> Vec<Argv> {
         .collect()
 }
 
-/// What the system is told, when the user said nothing else.
-pub fn builtin(action: Action) -> Vec<Argv> {
-    match (action, cfg!(target_os = "macos"), cfg!(windows)) {
-        (Action::Lock, true, _) => words(&[&["/usr/bin/pmset", "displaysleepnow"]]),
-        (Action::Lock, _, true) => words(&[&["rundll32.exe", "user32.dll,LockWorkStation"]]),
-        (Action::Lock, _, _) => words(&[
-            &["loginctl", "lock-sessions"],
-            &["xdg-screensaver", "lock"],
-            &["gnome-screensaver-command", "--lock"],
-        ]),
-        (Action::Off, true, _) => words(&[&["/sbin/shutdown", "-h", "now"]]),
-        (Action::Off, _, true) => words(&[&["shutdown", "/s", "/t", "0"]]),
-        (Action::Off, _, _) => words(&[&["systemctl", "poweroff"], &["shutdown", "-h", "now"]]),
+/// What switches the computer off, when the user said nothing else.
+pub fn builtin_off() -> Vec<Argv> {
+    if cfg!(target_os = "macos") {
+        words(&[&["/sbin/shutdown", "-h", "now"]])
+    } else if cfg!(windows) {
+        words(&[&["shutdown", "/s", "/t", "0"]])
+    } else {
+        words(&[&["systemctl", "poweroff"], &["shutdown", "-h", "now"]])
     }
+}
+
+/// The display session of a user, in the output of `loginctl show-user -p Display --value`.
+pub fn parse_session(output: &str) -> Option<String> {
+    let id = output.trim();
+    (!id.is_empty() && id.len() < 32 && id.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+        .then(|| id.to_string())
+}
+
+/// Whether `loginctl show-session -p LockedHint --value` says that the session is locked.
+pub fn parse_locked(output: &str) -> bool {
+    output.trim() == "yes"
+}
+
+/// Where a program is: a path that works, or a file in a directory of `path`.
+pub fn find_program(program: &str, path: &str) -> Option<std::path::PathBuf> {
+    if program.contains('/') || program.contains('\\') {
+        return Path::new(program).is_file().then(|| program.into());
+    }
+    std::env::split_paths(path)
+        .map(|directory| directory.join(program))
+        .find(|candidate| candidate.is_file())
+}
+
+/// What locks the computer here, and the session to look at. On Linux that is a lock of the
+/// own session by logind, which a user may do without a password, and the lock of a desktop
+/// when it is there. Never the lock of all sessions, which asks for the password of root.
+fn builtin_lock(path: &str) -> (Vec<Argv>, Option<String>) {
+    if cfg!(target_os = "macos") {
+        return (words(&[&["/usr/bin/pmset", "displaysleepnow"]]), None);
+    }
+    if cfg!(windows) {
+        return (
+            words(&[&["rundll32.exe", "user32.dll,LockWorkStation"]]),
+            None,
+        );
+    }
+    let mut list = Vec::new();
+    let mut session = None;
+    if find_program("loginctl", path).is_some() {
+        session = session_of_user();
+        if let Some(id) = &session {
+            list.push(words(&[&["loginctl", "--no-ask-password", "lock-session", id]]).remove(0));
+        }
+    }
+    for command in [
+        &["xdg-screensaver", "lock"][..],
+        &["gnome-screensaver-command", "--lock"],
+    ] {
+        if find_program(command[0], path).is_some() {
+            list.push(command.iter().map(|word| (*word).to_string()).collect());
+        }
+    }
+    (list, session)
+}
+
+#[cfg(unix)]
+fn session_of_user() -> Option<String> {
+    let uid = rustix::process::getuid().as_raw();
+    if let Ok(id) = std::env::var("XDG_SESSION_ID")
+        && let Some(id) = parse_session(&id)
+    {
+        return Some(id);
+    }
+    let output = capture(
+        &[
+            "loginctl".into(),
+            "--no-ask-password".into(),
+            "show-user".into(),
+            uid.to_string(),
+            "-p".into(),
+            "Display".into(),
+            "--value".into(),
+        ],
+        LOCK_LIMIT,
+    )
+    .ok()?;
+    parse_session(&output)
+}
+
+#[cfg(not(unix))]
+fn session_of_user() -> Option<String> {
+    None
 }
 
 impl SystemActor {
     pub fn new(commands: &Commands, forbid_builtin: bool) -> Self {
+        let (lock, session) = if !commands.lock.is_empty() || forbid_builtin {
+            (Vec::new(), None)
+        } else {
+            builtin_lock(&std::env::var("PATH").unwrap_or_default())
+        };
         Self {
-            lock: commands.lock.clone(),
-            off: commands.off.clone(),
+            custom_lock: commands.lock.clone(),
+            custom_off: commands.off.clone(),
+            lock,
+            session,
             forbid_builtin,
         }
+    }
+
+    /// Whether something here can lock, found out at the start without locking. `Err` says what
+    /// is missing. In a test, where the commands of the system are refused, it is fine.
+    pub fn check(&self) -> Result<(), String> {
+        if !self.custom_lock.is_empty() {
+            let path = std::env::var("PATH").unwrap_or_default();
+            return match self
+                .custom_lock
+                .iter()
+                .find(|command| find_program(&command[0], &path).is_none())
+            {
+                Some(command) => Err(format!(
+                    "the command to lock in the settings, {}, is not there",
+                    command[0]
+                )),
+                None => Ok(()),
+            };
+        }
+        if self.forbid_builtin || !self.lock.is_empty() {
+            return Ok(());
+        }
+        Err("nothing here can lock this computer for you without a password: loginctl cannot find your session, and there is no xdg-screensaver or gnome-screensaver-command. Name a command for lock in the settings".into())
     }
 
     /// The commands that will be tried, written for a person.
     pub fn describe(&self, action: Action) -> String {
         let list = self.commands(action);
         if list.is_empty() {
-            return "none: the commands of the system are refused here".into();
+            return if self.forbid_builtin {
+                "none: the commands of the system are refused here".into()
+            } else {
+                "none".into()
+            };
         }
         list.iter()
             .map(|command| command.join(" "))
@@ -69,9 +191,9 @@ impl SystemActor {
     /// A test that gets here with the commands of the system would lock this computer.
     fn refuse_a_test(&self, action: Action) {
         let own = if action == Action::Lock {
-            &self.lock
+            &self.custom_lock
         } else {
-            &self.off
+            &self.custom_off
         };
         assert!(
             !(cfg!(test) && own.is_empty() && !self.forbid_builtin),
@@ -80,17 +202,45 @@ impl SystemActor {
     }
 
     fn commands(&self, action: Action) -> Vec<Argv> {
-        let own = if action == Action::Lock {
-            &self.lock
-        } else {
-            &self.off
+        let (own, system) = match action {
+            Action::Lock => (&self.custom_lock, self.lock.clone()),
+            Action::Off => (&self.custom_off, builtin_off()),
         };
         if !own.is_empty() {
             own.clone()
         } else if self.forbid_builtin {
             Vec::new()
         } else {
-            builtin(action)
+            system
+        }
+    }
+
+    /// Whether the session that logind was asked to lock says that it is locked.
+    fn is_locked(&self) -> bool {
+        let Some(id) = &self.session else {
+            return true;
+        };
+        let started = Instant::now();
+        loop {
+            let said = capture(
+                &[
+                    "loginctl".into(),
+                    "--no-ask-password".into(),
+                    "show-session".into(),
+                    id.clone(),
+                    "-p".into(),
+                    "LockedHint".into(),
+                    "--value".into(),
+                ],
+                LOCK_LIMIT,
+            );
+            if said.as_deref().is_ok_and(parse_locked) {
+                return true;
+            }
+            if started.elapsed() >= LOCKED_WITHIN {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
     }
 }
@@ -102,9 +252,24 @@ impl Actor for SystemActor {
         if list.is_empty() {
             return Err("the commands of the system are refused in this environment".into());
         }
+        let limit = if action == Action::Lock {
+            LOCK_LIMIT
+        } else {
+            LIMIT
+        };
+        let own = action == Action::Lock && !self.custom_lock.is_empty();
         let mut errors = Vec::new();
         for command in &list {
-            match run(command, LIMIT) {
+            match run(command, limit) {
+                Ok(())
+                    if action == Action::Lock
+                        && !own
+                        && command[0] == "loginctl"
+                        && !self.is_locked() =>
+                {
+                    errors
+                        .push("loginctl: it ended well and the session is not locked".to_string());
+                }
                 Ok(()) => return Ok(()),
                 Err(error) => errors.push(format!("{}: {error}", command[0])),
             }
@@ -115,23 +280,39 @@ impl Actor for SystemActor {
 
 /// Runs a command and waits for it, not longer than `limit`.
 pub fn run(command: &[String], limit: Duration) -> Result<(), String> {
+    capture(command, limit).map(|_| ())
+}
+
+/// Runs a command, waits for it, and gives what it wrote.
+pub fn capture(command: &[String], limit: Duration) -> Result<String, String> {
     let (program, arguments) = command.split_first().ok_or("there is no command")?;
     let mut child = Command::new(program)
         .args(arguments)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|error| error.to_string())?;
+    let mut stdout = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        if let Some(out) = stdout.as_mut() {
+            let _ = out.take(4096).read_to_string(&mut text);
+        }
+        text
+    });
     let started = Instant::now();
     loop {
         match child.try_wait() {
-            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) if status.success() => return Ok(reader.join().unwrap_or_default()),
             Ok(Some(status)) => return Err(format!("it ended with {status}")),
             Ok(None) if started.elapsed() >= limit => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("it did not end within {} s", limit.as_secs()));
+                return Err(format!(
+                    "it did not end within {} s",
+                    limit.as_secs().max(1)
+                ));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
             Err(error) => return Err(error.to_string()),
@@ -148,12 +329,85 @@ mod tests {
     }
 
     #[test]
-    fn the_commands_of_the_system_are_named_for_each_action() {
-        for action in [Action::Lock, Action::Off] {
-            assert_ne!(builtin(action), Vec::<Argv>::new());
-            assert!(builtin(action).iter().all(|command| !command.is_empty()));
+    fn a_lock_gets_two_seconds() {
+        assert_eq!(LOCK_LIMIT, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn the_command_that_switches_off_is_named_and_is_not_a_lock() {
+        assert_ne!(builtin_off(), Vec::<Argv>::new());
+        assert!(builtin_off().iter().all(|command| !command.is_empty()));
+        let (lock, _) = builtin_lock("");
+        assert_ne!(lock, builtin_off());
+    }
+
+    #[test]
+    fn locking_never_asks_for_a_password_and_never_locks_every_session() {
+        let (lock, _) = builtin_lock(&std::env::var("PATH").unwrap_or_default());
+        for command in &lock {
+            assert!(
+                !command.contains(&"lock-sessions".to_string()),
+                "{command:?}"
+            );
+            if command[0] == "loginctl" {
+                assert!(command.contains(&"--no-ask-password".to_string()));
+                assert!(command.contains(&"lock-session".to_string()));
+            }
         }
-        assert_ne!(builtin(Action::Lock), builtin(Action::Off));
+    }
+
+    #[test]
+    fn reads_the_session_and_whether_it_is_locked() {
+        assert_eq!(parse_session("c2\n"), Some("c2".into()));
+        assert_eq!(parse_session("2"), Some("2".into()));
+        for wrong in ["", "\n", "a b", "a;b", "x".repeat(40).as_str()] {
+            assert_eq!(parse_session(wrong), None, "{wrong:?}");
+        }
+        assert!(parse_locked("yes\n"));
+        for no in ["no\n", "", "Yes", "yes please"] {
+            assert!(!parse_locked(no), "{no:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finds_a_program_by_its_path_or_in_the_directories() {
+        assert!(find_program("sh", "/bin:/usr/bin").is_some());
+        assert!(find_program("/bin/sh", "").is_some());
+        assert!(find_program("no-such-program-here", "/bin:/usr/bin").is_none());
+        assert!(find_program("/nonexistent/x", "/bin").is_none());
+        assert!(find_program("sh", "").is_none());
+    }
+
+    #[test]
+    fn the_start_check_says_what_is_missing() {
+        let none = SystemActor {
+            custom_lock: vec![],
+            custom_off: vec![],
+            lock: vec![],
+            session: None,
+            forbid_builtin: false,
+        };
+        assert!(
+            none.check()
+                .unwrap_err()
+                .contains("Name a command for lock")
+        );
+        let some = SystemActor {
+            lock: vec![argv(&["loginctl"])],
+            ..none
+        };
+        assert_eq!(some.check(), Ok(()));
+        let refused = SystemActor::new(&Commands::default(), true);
+        assert_eq!(refused.check(), Ok(()));
+        let missing = SystemActor::new(
+            &Commands {
+                lock: vec![argv(&["/nonexistent/lock"])],
+                off: vec![],
+            },
+            true,
+        );
+        assert!(missing.check().unwrap_err().contains("is not there"));
     }
 
     #[test]
@@ -164,12 +418,8 @@ mod tests {
         };
         let actor = SystemActor::new(&own, false);
         assert_eq!(actor.describe(Action::Lock), "mine lock");
-        assert_eq!(actor.commands(Action::Off), builtin(Action::Off));
-        assert!(
-            actor
-                .describe(Action::Off)
-                .contains(&builtin(Action::Off)[0][0])
-        );
+        assert_eq!(actor.commands(Action::Off), builtin_off());
+        assert!(actor.describe(Action::Off).contains(&builtin_off()[0][0]));
     }
 
     #[test]

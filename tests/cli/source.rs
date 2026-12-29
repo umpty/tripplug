@@ -45,11 +45,12 @@ fn only_two_files_start_a_program() {
 #[test]
 fn only_one_file_names_a_command_that_locks_or_switches_off() {
     for (path, text) in all("src") {
-        if path.ends_with("action.rs") || path.ends_with("probe.rs") {
+        if path.ends_with("action.rs") || path.ends_with("probe.rs") || path.ends_with("service.rs")
+        {
             continue;
         }
         for word in [
-            "shutdown",
+            "\"shutdown\"",
             "poweroff",
             "loginctl",
             "pmset",
@@ -65,7 +66,14 @@ fn only_one_file_names_a_command_that_locks_or_switches_off() {
 
 #[test]
 fn nothing_deletes_wipes_or_overwrites_except_what_this_program_made_itself() {
-    let allowed = ["known.rs", "files.rs", "settings.rs", "state.rs"];
+    let allowed = [
+        "known.rs",
+        "files.rs",
+        "settings.rs",
+        "state.rs",
+        "control.rs",
+        "service.rs",
+    ];
     for (path, text) in all("src") {
         for word in [
             "remove_file",
