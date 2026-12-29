@@ -114,6 +114,12 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - name: every system is there
+        run: |
+          for system in linux-x86_64.tar.gz linux-aarch64.tar.gz macos-x86_64.tar.gz macos-aarch64.tar.gz windows-x86_64.zip windows-aarch64.zip; do
+            file="dist/${GITHUB_REPOSITORY#*/}-$GITHUB_REF_NAME-$system"
+            test -s "$file" || { echo "::error::the release has no $file"; exit 1; }
+          done
       - run: if [ -d dist ]; then cd dist && sha256sum -- * > checksums.txt; fi
       - id: assets
         run: test -d dist && echo present=true >> "$GITHUB_OUTPUT" || true

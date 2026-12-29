@@ -4,15 +4,17 @@
 
 Locks or switches off your own computer when an unknown USB device appears or a device you wear as a cord disappears.
 
-Not released yet. `tripplug on` guards your computer: when a device that is not known appears, or a cord goes, it locks. It can switch the computer off too, but only when you wrote that in the settings and confirmed it once. Nothing in it deletes, wipes or overwrites anything but its own files.
+`tripplug on` guards your computer: when a device that is not known appears, or a cord goes, it locks. It can switch the computer off too, but only when you wrote that in the settings and confirmed it once. Nothing in it deletes, wipes or overwrites anything but its own files.
 
 ## Install and update
 
-Not released yet. Build it with `cargo build --release`, or wait for the release. After the release:
+On Linux and macOS:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/umpty/install/main/install.sh | sh -s -- tripplug
 ```
+
+On Windows:
 
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/umpty/install/main/install.ps1))) -Name tripplug
