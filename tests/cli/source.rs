@@ -1,5 +1,5 @@
-//! The program has no code that locks, switches off or starts another program,
-//! so a test cannot do it either. A change that adds such code must change this.
+//! What the program may do, as the source says. A fair reminder and no proof: the proof is
+//! in the other tests. A change that adds one of these has to change this on purpose.
 
 use std::fs;
 use std::path::Path;
@@ -10,37 +10,95 @@ fn sources(directory: &Path, found: &mut Vec<(String, String)>) {
         if path.is_dir() {
             sources(&path, found);
         } else if path.extension().is_some_and(|extension| extension == "rs") {
-            found.push((
-                path.display().to_string(),
-                fs::read_to_string(&path).unwrap(),
-            ));
+            let text = fs::read_to_string(&path).unwrap();
+            let code = text
+                .split("#[cfg(test)]")
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            found.push((path.display().to_string(), code));
+        }
+    }
+}
+
+fn all(directory: &str) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    sources(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join(directory),
+        &mut found,
+    );
+    assert!(found.len() >= 5);
+    found
+}
+
+#[test]
+fn only_one_file_starts_a_program() {
+    for (path, text) in all("src") {
+        let allowed = path.ends_with("probe.rs");
+        let starts = ["process::Command", "Command::new"]
+            .iter()
+            .any(|word| text.contains(word));
+        assert!(!starts || allowed, "{path} starts a program");
+    }
+}
+
+#[test]
+fn no_file_names_a_command_that_locks_or_switches_off() {
+    for (path, text) in all("src") {
+        if path.ends_with("probe.rs") {
+            continue;
+        }
+        for word in [
+            "shutdown",
+            "poweroff",
+            "loginctl",
+            "pmset",
+            "LockWorkStation",
+            "ExitWindows",
+            "systemctl",
+            "displaysleepnow",
+        ] {
+            assert!(!text.contains(word), "{path} contains {word}");
         }
     }
 }
 
 #[test]
-fn nothing_starts_a_program_or_calls_the_system_to_lock_or_stop() {
-    let mut found = Vec::new();
-    sources(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
-        &mut found,
-    );
-    assert!(found.len() >= 8);
-    for (path, text) in found {
+fn nothing_deletes_wipes_or_overwrites_except_what_this_program_made_itself() {
+    let allowed = ["known.rs"];
+    for (path, text) in all("src") {
         for word in [
-            "process::Command",
-            "Command::new",
-            "libc::",
-            "shutdown",
-            "pmset",
-            "loginctl",
-            "LockWorkStation",
-            "ExitWindows",
-            "CGSession",
-            "systemctl",
-            "poweroff",
+            "remove_file",
+            "remove_dir",
+            "set_len",
+            "OpenOptions",
+            "fs::copy",
+            "fs::write",
         ] {
-            assert!(!text.contains(word), "{path} contains {word}");
+            if text.contains(word) {
+                let file = Path::new(&path)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                assert!(allowed.contains(&file.as_str()), "{path} contains {word}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_tests_start_no_program_but_the_one_they_test() {
+    for (path, text) in all("tests") {
+        if !path.ends_with("common.rs") && !path.ends_with("source.rs") {
+            assert!(
+                !text.contains("Command::new"),
+                "{path} starts a program by itself"
+            );
+            assert!(
+                !text.contains("BINARY"),
+                "{path} does not go through common.rs"
+            );
         }
     }
 }

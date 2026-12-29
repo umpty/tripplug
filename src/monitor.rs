@@ -1,27 +1,106 @@
 //! Follows the devices that are plugged in, from notices of the system and from
-//! a new look at the list now and then.
+//! looks at the list now and then.
+//!
+//! A device is present, gone or unknown. Only a device that two looks, a stated
+//! time apart, both do not find is gone. A look that fails, and a device that
+//! cannot be read, are never a device that is gone.
 
-use std::collections::BTreeMap;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::device::Device;
 use crate::error::Error;
 
-/// A change that the system reports.
+/// How long after a notice the list is read, so that a device is complete.
+pub const DEBOUNCE: Duration = Duration::from_millis(30);
+/// How long after a look that did not find a device the next look comes. A device that
+/// two looks this far apart both miss is gone.
+pub const CONFIRM: Duration = Duration::from_millis(250);
+/// How long after a failed look it is tried again.
+pub const RETRY: Duration = Duration::from_secs(1);
+/// How long a device that cannot be read is given to be set up before it is named.
+pub const SETTLE: Duration = Duration::from_millis(1500);
+/// A clock that runs this much faster than time that passed awake means a sleep.
+pub const JUMP: Duration = Duration::from_secs(3);
+
+/// A device that the system has and that cannot be read completely.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Change {
-    Plugged(Device),
-    Unplugged(Device),
+pub struct Unreadable {
+    pub slot: String,
+    pub place: String,
+    pub vendor: Option<u16>,
+    pub product: Option<u16>,
+    pub why: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reading {
+    Read(Device),
+    Unread(Unreadable),
+}
+
+impl Reading {
+    pub fn slot(&self) -> &str {
+        match self {
+            Self::Read(device) => &device.slot,
+            Self::Unread(unreadable) => &unreadable.slot,
+        }
+    }
+}
+
+/// A notice of the system. It says that something changed, and nothing more is trusted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Notice {
+    pub added: bool,
+    /// Where, and what, when the notice says so.
+    pub slot: Option<String>,
+    pub vendor: Option<u16>,
+    pub product: Option<u16>,
 }
 
 /// Where the devices come from. The system gives them, and tests give their own.
 pub trait Source {
-    /// The devices that are plugged in now.
-    fn snapshot(&mut self) -> Result<Vec<Device>, Error>;
+    /// Everything that the system has, readable or not.
+    fn look(&mut self) -> Result<Vec<Reading>, Error>;
 
-    /// The next change within `timeout`, or none when nothing happened.
-    fn next(&mut self, timeout: Duration) -> Result<Option<Change>, Error>;
+    /// The next notice within `timeout`, or none.
+    fn wait(&mut self, timeout: Duration) -> Result<Option<Notice>, Error>;
+
+    /// Whether notices still arrive.
+    fn notices_alive(&self) -> bool {
+        true
+    }
+}
+
+pub trait Clock {
+    /// Time that passed awake since the start.
+    fn elapsed(&self) -> Duration;
+    /// The clock on the wall. It also runs during a sleep.
+    fn wall(&self) -> SystemTime;
+}
+
+pub struct SystemClock(Instant);
+
+impl SystemClock {
+    pub fn new() -> Self {
+        Self(Instant::now())
+    }
+}
+
+impl Default for SystemClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clock for SystemClock {
+    fn elapsed(&self) -> Duration {
+        self.0.elapsed()
+    }
+
+    fn wall(&self) -> SystemTime {
+        SystemTime::now()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,299 +108,808 @@ pub enum Kind {
     /// Plugged in when the watching began.
     Present,
     Plugged,
+    /// Confirmed by a second look.
     Unplugged,
+    /// New, and it cannot be read.
+    Unreadable,
+    /// A device that could not be read, and is not found any more.
+    UnreadableGone,
+    /// A device that could not be read, and can now.
+    Read,
+    /// A notice said that it came, and it was gone before it could be read.
+    PluggedGone,
+    /// The list cannot be read. Nothing is known until it can.
+    Blind,
+    Sighted,
+    /// Notices do not arrive any more. Only the looks see changes.
+    Deaf,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Via {
-    /// The system said so.
+    /// A notice of the system led to the look that showed it.
     Notice,
-    /// The system did not say so, and the list showed it.
+    /// The look came on its own, and the system had not said so.
     Rescan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Subject {
+    Device(Device),
+    Unread(Unreadable),
+    Text(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Event {
     pub kind: Kind,
-    pub device: Device,
+    pub subject: Subject,
     pub via: Via,
     /// When this program learned of it.
     pub at: SystemTime,
 }
 
-pub struct Monitor<S> {
-    source: S,
-    present: BTreeMap<String, Device>,
-    queue: VecDeque<Event>,
-    rescan: Duration,
-    next_rescan: Instant,
+impl Event {
+    pub fn device(&self) -> Option<&Device> {
+        match &self.subject {
+            Subject::Device(device) => Some(device),
+            _ => None,
+        }
+    }
 }
 
-impl<S: Source> Monitor<S> {
-    /// Takes the list of devices that are plugged in. `source` has to be
-    /// watching already, so that nothing falls between the list and the notices.
-    pub fn start(mut source: S, rescan: Duration) -> Result<(Self, Vec<Device>), Error> {
-        let devices = source.snapshot()?;
-        let present = devices
+struct Ghost {
+    vendor: u16,
+    product: u16,
+    since: Duration,
+}
+
+pub struct Monitor<S, C> {
+    source: S,
+    clock: C,
+    present: BTreeMap<String, Reading>,
+    missing: BTreeMap<String, Duration>,
+    changed: BTreeMap<String, Device>,
+    unsettled: BTreeMap<String, (Unreadable, Duration)>,
+    ghosts: BTreeMap<String, Ghost>,
+    queue: VecDeque<Event>,
+    rescan: Duration,
+    due: Duration,
+    via_notice: bool,
+    blind_since: Option<Duration>,
+    deaf_told: bool,
+    last_seen: SystemTime,
+    last_elapsed: Duration,
+    last_wall: SystemTime,
+    woke: Option<Duration>,
+}
+
+impl<S: Source, C: Clock> Monitor<S, C> {
+    /// Takes the first look. `source` has to be watching already, so that nothing falls
+    /// between the look and the notices. A first look that fails is an error.
+    pub fn start(mut source: S, clock: C, rescan: Duration) -> Result<(Self, Vec<Reading>), Error> {
+        let readings = source.look()?;
+        let now = clock.elapsed();
+        let present = readings
             .iter()
-            .map(|device| (device.slot.clone(), device.clone()))
+            .map(|reading| (reading.slot().to_string(), reading.clone()))
             .collect();
         let monitor = Self {
             source,
             present,
+            missing: BTreeMap::new(),
+            changed: BTreeMap::new(),
+            unsettled: BTreeMap::new(),
+            ghosts: BTreeMap::new(),
             queue: VecDeque::new(),
             rescan,
-            next_rescan: Instant::now() + rescan,
+            due: now + rescan,
+            via_notice: false,
+            blind_since: None,
+            deaf_told: false,
+            last_seen: clock.wall(),
+            last_elapsed: now,
+            last_wall: clock.wall(),
+            woke: None,
+            clock,
         };
-        Ok((monitor, devices))
+        Ok((monitor, readings))
     }
 
-    /// The next change, waiting up to `wait` for it.
+    /// The next change, waiting up to `wait` for it. It only fails when the source
+    /// itself cannot go on.
     pub fn next(&mut self, wait: Duration) -> Result<Option<Event>, Error> {
-        let ends = Instant::now() + wait;
+        let ends = self.clock.elapsed() + wait;
         loop {
             if let Some(event) = self.queue.pop_front() {
                 return Ok(Some(event));
             }
-            if Instant::now() >= self.next_rescan {
-                self.rescan()?;
-                self.next_rescan = Instant::now() + self.rescan;
-                if !self.queue.is_empty() {
-                    continue;
-                }
+            let now = self.clock.elapsed();
+            self.notice_a_sleep(now);
+            if now >= self.due {
+                self.look(now);
+                continue;
             }
-            let until = ends
-                .min(self.next_rescan)
-                .saturating_duration_since(Instant::now());
-            match self.source.next(until)? {
-                Some(change) => self.apply(change, Via::Notice),
-                None if Instant::now() >= ends => return Ok(None),
-                None => {}
+            if now >= ends {
+                return Ok(None);
             }
-        }
-    }
-
-    pub fn present(&self) -> impl Iterator<Item = &Device> {
-        self.present.values()
-    }
-
-    fn apply(&mut self, change: Change, via: Via) {
-        let at = SystemTime::now();
-        match change {
-            Change::Plugged(device) => self.plug(device, via, at),
-            Change::Unplugged(device) => {
-                if let Some(device) = self.present.remove(&device.slot) {
-                    self.queue_event(Kind::Unplugged, device, via, at);
-                }
+            if let Some(notice) = self.source.wait(ends.min(self.due).saturating_sub(now))? {
+                self.on_notice(&notice);
+            }
+            if !self.deaf_told && !self.source.notices_alive() {
+                self.deaf_told = true;
+                let text = "the system sends no more notices of changes".to_string();
+                self.push(Kind::Deaf, Subject::Text(text));
             }
         }
     }
 
-    fn plug(&mut self, device: Device, via: Via, at: SystemTime) {
-        match self.present.get(&device.slot) {
-            Some(known) if known.identity == device.identity => return,
-            Some(_) => {
-                if let Some(gone) = self.present.remove(&device.slot) {
-                    self.queue_event(Kind::Unplugged, gone, via, at);
-                }
-            }
-            None => {}
-        }
-        self.present.insert(device.slot.clone(), device.clone());
-        self.queue_event(Kind::Plugged, device, via, at);
+    /// The devices that are present now, not the ones that cannot be read.
+    pub fn present_devices(&self) -> Vec<Device> {
+        self.present
+            .values()
+            .filter_map(|reading| match reading {
+                Reading::Read(device) => Some(device.clone()),
+                Reading::Unread(_) => None,
+            })
+            .collect()
     }
 
-    fn queue_event(&mut self, kind: Kind, device: Device, via: Via, at: SystemTime) {
+    /// Time that passed awake since the start.
+    pub fn elapsed(&self) -> Duration {
+        self.clock.elapsed()
+    }
+
+    /// When the clock last jumped ahead of the time awake, as after a sleep.
+    pub fn last_wake(&self) -> Option<Duration> {
+        self.woke
+    }
+
+    /// When the list was last read, and since when it cannot be.
+    pub fn last_seen(&self) -> (SystemTime, Option<Duration>) {
+        (self.last_seen, self.blind_since)
+    }
+
+    fn push(&mut self, kind: Kind, subject: Subject) {
+        let via = if self.via_notice {
+            Via::Notice
+        } else {
+            Via::Rescan
+        };
+        let at = self.clock.wall();
         self.queue.push_back(Event {
             kind,
-            device,
+            subject,
             via,
             at,
         });
     }
 
-    fn rescan(&mut self) -> Result<(), Error> {
-        let now = SystemTime::now();
-        let seen = self.source.snapshot()?;
-        let slots: Vec<&str> = seen.iter().map(|device| device.slot.as_str()).collect();
-        let gone: Vec<Device> = self
+    fn notice_a_sleep(&mut self, now: Duration) {
+        let wall = self.clock.wall();
+        if let Ok(passed) = wall.duration_since(self.last_wall)
+            && passed > now.saturating_sub(self.last_elapsed) + JUMP
+        {
+            self.due = now;
+            self.woke = Some(now);
+            self.via_notice = true;
+        }
+        self.last_wall = wall;
+        self.last_elapsed = now;
+    }
+
+    fn on_notice(&mut self, notice: &Notice) {
+        let now = self.clock.elapsed();
+        self.via_notice = true;
+        self.due = self.due.min(now + DEBOUNCE);
+        if let (true, Some(slot), Some(vendor), Some(product)) =
+            (notice.added, &notice.slot, notice.vendor, notice.product)
+        {
+            self.ghosts.insert(
+                slot.clone(),
+                Ghost {
+                    vendor,
+                    product,
+                    since: now,
+                },
+            );
+        }
+    }
+
+    fn look(&mut self, now: Duration) {
+        match self.source.look() {
+            Err(error) => {
+                if self.blind_since.is_none() {
+                    self.blind_since = Some(now);
+                    self.push(Kind::Blind, Subject::Text(error.to_string()));
+                }
+                self.due = now + RETRY;
+            }
+            Ok(readings) => {
+                if let Some(since) = self.blind_since.take() {
+                    let text = format!("blind for {} s", now.saturating_sub(since).as_secs());
+                    self.push(Kind::Sighted, Subject::Text(text));
+                }
+                self.last_seen = self.clock.wall();
+                let again = self.apply(&readings, now);
+                if again {
+                    self.due = now + CONFIRM;
+                } else {
+                    self.due = now + self.rescan;
+                    self.via_notice = false;
+                }
+            }
+        }
+    }
+
+    /// Returns whether another look is needed to be sure.
+    fn apply(&mut self, readings: &[Reading], now: Duration) -> bool {
+        let mut again = false;
+        for reading in readings {
+            let slot = reading.slot().to_string();
+            self.missing.remove(&slot);
+            self.ghosts.remove(&slot);
+            again |= self.apply_one(&slot, reading, now);
+        }
+        again |= self.apply_ghosts(now);
+        let absent: Vec<String> = self
             .present
-            .values()
-            .filter(|device| !slots.contains(&device.slot.as_str()))
+            .keys()
+            .chain(self.unsettled.keys())
+            .filter(|slot| {
+                !readings
+                    .iter()
+                    .any(|reading| reading.slot() == slot.as_str())
+            })
             .cloned()
             .collect();
-        for device in gone {
-            self.apply(Change::Unplugged(device), Via::Rescan);
+        for slot in absent {
+            match self.missing.get(&slot) {
+                Some(first) if now.saturating_sub(*first) >= CONFIRM => {
+                    self.missing.remove(&slot);
+                    self.changed.remove(&slot);
+                    if let Some((unreadable, _)) = self.unsettled.remove(&slot) {
+                        self.push(Kind::PluggedGone, Subject::Unread(unreadable));
+                    }
+                    match self.present.remove(&slot) {
+                        Some(Reading::Read(device)) => {
+                            self.push(Kind::Unplugged, Subject::Device(device));
+                        }
+                        Some(Reading::Unread(unreadable)) => {
+                            self.push(Kind::UnreadableGone, Subject::Unread(unreadable));
+                        }
+                        None => {}
+                    }
+                }
+                Some(_) => again = true,
+                None => {
+                    self.missing.insert(slot, now);
+                    again = true;
+                }
+            }
         }
-        for device in seen {
-            self.plug(device, Via::Rescan, now);
+        again
+    }
+
+    fn apply_one(&mut self, slot: &str, reading: &Reading, now: Duration) -> bool {
+        match (self.present.get(slot).cloned(), reading) {
+            (None, Reading::Read(device)) => {
+                self.unsettled.remove(slot);
+                self.present.insert(slot.into(), reading.clone());
+                self.push(Kind::Plugged, Subject::Device(device.clone()));
+            }
+            (None, Reading::Unread(unreadable)) => {
+                let since = self.unsettled.get(slot).map(|(_, since)| *since);
+                match since {
+                    Some(since) if now.saturating_sub(since) >= SETTLE => {
+                        self.unsettled.remove(slot);
+                        self.present.insert(slot.into(), reading.clone());
+                        self.push(Kind::Unreadable, Subject::Unread(unreadable.clone()));
+                    }
+                    Some(_) => return true,
+                    None => {
+                        self.unsettled
+                            .insert(slot.into(), (unreadable.clone(), now));
+                        return true;
+                    }
+                }
+            }
+            (Some(Reading::Read(old)), Reading::Read(new)) => {
+                if old.identity == new.identity && old.classes == new.classes {
+                    self.changed.remove(slot);
+                    self.present.insert(slot.into(), reading.clone());
+                } else if self.changed.get(slot).is_some_and(|seen| {
+                    seen.identity == new.identity && seen.classes == new.classes
+                }) {
+                    self.changed.remove(slot);
+                    self.present.insert(slot.into(), reading.clone());
+                    self.push(Kind::Unplugged, Subject::Device(old));
+                    self.push(Kind::Plugged, Subject::Device(new.clone()));
+                } else {
+                    self.changed.insert(slot.into(), new.clone());
+                    return true;
+                }
+            }
+            (Some(Reading::Read(_)), Reading::Unread(_)) => {
+                self.changed.remove(slot);
+            }
+            (Some(Reading::Unread(_)), Reading::Read(device)) => {
+                self.present.insert(slot.into(), reading.clone());
+                self.push(Kind::Read, Subject::Device(device.clone()));
+            }
+            (Some(Reading::Unread(_)), Reading::Unread(_)) => {}
         }
-        Ok(())
+        false
+    }
+
+    fn apply_ghosts(&mut self, now: Duration) -> bool {
+        let mut again = false;
+        let slots: Vec<String> = self.ghosts.keys().cloned().collect();
+        for slot in slots {
+            let Some(ghost) = self.ghosts.get(&slot) else {
+                continue;
+            };
+            if now.saturating_sub(ghost.since) < CONFIRM {
+                again = true;
+                continue;
+            }
+            let (vendor, product) = (ghost.vendor, ghost.product);
+            self.ghosts.remove(&slot);
+            if !self.present.contains_key(&slot) {
+                let unreadable = Unreadable {
+                    place: slot.clone(),
+                    slot,
+                    vendor: Some(vendor),
+                    product: Some(product),
+                    why: "it was gone before it could be read".into(),
+                };
+                self.push(Kind::PluggedGone, Subject::Unread(unreadable));
+            }
+        }
+        again
     }
 }
 
 #[cfg(test)]
 pub(crate) mod fake {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
     use super::*;
 
-    /// A source that plays a script and then ends.
+    /// A clock that only moves when the source waits or a test moves it.
+    #[derive(Clone)]
+    pub(crate) struct FakeClock {
+        pub(crate) awake: Rc<Cell<Duration>>,
+        pub(crate) asleep: Rc<Cell<Duration>>,
+        base: SystemTime,
+    }
+
+    impl FakeClock {
+        pub(crate) fn new() -> Self {
+            Self {
+                awake: Rc::new(Cell::new(Duration::ZERO)),
+                asleep: Rc::new(Cell::new(Duration::ZERO)),
+                base: SystemTime::UNIX_EPOCH + Duration::from_hours(500_000),
+            }
+        }
+    }
+
+    impl Clock for FakeClock {
+        fn elapsed(&self) -> Duration {
+            self.awake.get()
+        }
+
+        fn wall(&self) -> SystemTime {
+            self.base + self.awake.get() + self.asleep.get()
+        }
+    }
+
+    /// A source that plays a script.
     pub(crate) struct Script {
-        pub(crate) lists: VecDeque<Vec<Device>>,
-        pub(crate) changes: VecDeque<Change>,
+        pub(crate) clock: FakeClock,
+        pub(crate) looks: VecDeque<Result<Vec<Reading>, String>>,
+        pub(crate) notices: VecDeque<(Duration, Notice)>,
+        pub(crate) looked_at: Vec<Duration>,
+        pub(crate) alive: bool,
+        /// When the computer sleeps, and for how long.
+        pub(crate) sleeps: VecDeque<(Duration, Duration)>,
+        /// What the looks give from a time on. Used before the sequence of looks.
+        pub(crate) timeline: Vec<(Duration, Result<Vec<Reading>, String>)>,
     }
 
     impl Script {
-        pub(crate) fn new(list: Vec<Device>, changes: Vec<Change>) -> Self {
+        pub(crate) fn new(clock: &FakeClock, first: Vec<Reading>) -> Self {
             Self {
-                lists: VecDeque::from([list]),
-                changes: changes.into(),
+                clock: clock.clone(),
+                looks: VecDeque::from([Ok(first)]),
+                notices: VecDeque::new(),
+                looked_at: Vec::new(),
+                alive: true,
+                sleeps: VecDeque::new(),
+                timeline: Vec::new(),
             }
+        }
+
+        /// What the next looks give. The last one is given again and again.
+        pub(crate) fn then(mut self, look: Result<Vec<Reading>, String>) -> Self {
+            self.looks.push_back(look);
+            self
         }
     }
 
     impl Source for Script {
-        fn snapshot(&mut self) -> Result<Vec<Device>, Error> {
-            if self.lists.len() > 1 {
-                Ok(self.lists.pop_front().unwrap_or_default())
-            } else {
-                Ok(self.lists.front().cloned().unwrap_or_default())
+        fn look(&mut self) -> Result<Vec<Reading>, Error> {
+            self.looked_at.push(self.clock.elapsed());
+            if !self.timeline.is_empty() {
+                let now = self.clock.elapsed();
+                let current = self
+                    .timeline
+                    .iter()
+                    .rev()
+                    .find(|(from, _)| *from <= now)
+                    .map(|(_, look)| look.clone());
+                return current
+                    .unwrap_or_else(|| self.looks.front().cloned().unwrap_or(Ok(vec![])))
+                    .map_err(Error::List);
             }
+            let next = if self.looks.len() > 1 {
+                self.looks.pop_front()
+            } else {
+                self.looks.front().cloned()
+            };
+            next.unwrap_or(Ok(vec![])).map_err(Error::List)
         }
 
-        fn next(&mut self, _timeout: Duration) -> Result<Option<Change>, Error> {
-            self.changes
-                .pop_front()
-                .map(Some)
-                .ok_or_else(|| Error::Ended("the script is over".into()))
+        fn wait(&mut self, timeout: Duration) -> Result<Option<Notice>, Error> {
+            let now = self.clock.elapsed();
+            if let Some((at, length)) = self.sleeps.front().copied()
+                && at <= now + timeout
+            {
+                self.clock.awake.set(now.max(at));
+                self.clock.asleep.set(self.clock.asleep.get() + length);
+                self.sleeps.pop_front();
+                return Ok(None);
+            }
+            if let Some((at, _)) = self.notices.front()
+                && *at <= now + timeout
+            {
+                self.clock.awake.set(now.max(*at));
+                return Ok(self.notices.pop_front().map(|(_, notice)| notice));
+            }
+            self.clock.awake.set(now + timeout);
+            Ok(None)
+        }
+
+        fn notices_alive(&self) -> bool {
+            self.alive
         }
     }
 
-    pub(crate) fn device(slot: &str, identity: &str) -> Device {
-        Device {
+    pub(crate) fn read(slot: &str, spec: &str) -> Reading {
+        Reading::Read(crate::device::tests::device(slot, spec))
+    }
+
+    pub(crate) fn unread(slot: &str) -> Reading {
+        Reading::Unread(Unreadable {
             slot: slot.into(),
             place: format!("place {slot}"),
-            identity: identity.parse().unwrap(),
-            manufacturer: None,
-            name: None,
-            class: 0,
-        }
+            vendor: Some(1),
+            product: Some(2),
+            why: "no serial number".into(),
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::fake::{Script, device};
+    use super::fake::{FakeClock, Script, read, unread};
     use super::*;
 
-    const FAR: Duration = Duration::from_secs(3600);
+    const TEN: Duration = Duration::from_secs(10);
 
-    fn kinds(monitor: &mut Monitor<Script>) -> Vec<(Kind, String, Via)> {
+    fn run(
+        clock: &FakeClock,
+        source: Script,
+        seconds: u64,
+    ) -> (Vec<(Duration, Kind, String)>, Script) {
+        let (mut monitor, _) = Monitor::start(source, clock.clone(), TEN).unwrap();
         let mut seen = Vec::new();
-        while let Ok(Some(event)) = monitor.next(Duration::ZERO) {
-            seen.push((event.kind, event.device.slot, event.via));
+        let end = Duration::from_secs(seconds);
+        while clock.elapsed() < end {
+            while let Some(event) = monitor.next(end.saturating_sub(clock.elapsed())).unwrap() {
+                let name = match &event.subject {
+                    Subject::Device(device) => device.slot.clone(),
+                    Subject::Unread(unreadable) => unreadable.slot.clone(),
+                    Subject::Text(text) => text.clone(),
+                };
+                seen.push((clock.elapsed(), event.kind, name));
+            }
         }
-        seen
+        (seen, monitor.source)
+    }
+
+    fn at(milliseconds: u64) -> Duration {
+        Duration::from_millis(milliseconds)
+    }
+
+    fn added(slot: &str) -> Notice {
+        Notice {
+            added: true,
+            slot: Some(slot.into()),
+            vendor: Some(9),
+            product: Some(9),
+        }
+    }
+
+    fn removed() -> Notice {
+        Notice {
+            added: false,
+            slot: None,
+            vendor: None,
+            product: None,
+        }
     }
 
     #[test]
-    fn reports_a_plug_and_an_unplug() {
-        let mouse = device("a", "1:2");
-        let script = Script::new(
-            vec![],
-            vec![Change::Plugged(mouse.clone()), Change::Unplugged(mouse)],
-        );
-        let (mut monitor, now) = Monitor::start(script, FAR).unwrap();
-        assert_eq!(now.len(), 0);
-        assert_eq!(
-            kinds(&mut monitor),
-            [
-                (Kind::Plugged, "a".to_string(), Via::Notice),
-                (Kind::Unplugged, "a".to_string(), Via::Notice)
-            ]
-        );
-        assert_eq!(monitor.present().count(), 0);
+    fn a_plug_is_seen_after_the_debounce() {
+        let clock = FakeClock::new();
+        let mut source = Script::new(&clock, vec![]).then(Ok(vec![read("a", "1:2")]));
+        source.notices.push_back((at(1000), added("a")));
+        let (seen, _) = run(&clock, source, 5);
+        assert_eq!(seen, [(at(1030), Kind::Plugged, "a".to_string())]);
     }
 
     #[test]
     fn a_device_that_was_there_at_the_start_is_not_a_plug() {
-        let mouse = device("a", "1:2");
-        let script = Script::new(vec![mouse.clone()], vec![Change::Plugged(mouse)]);
-        let (mut monitor, now) = Monitor::start(script, FAR).unwrap();
-        assert_eq!(now.len(), 1);
-        assert_eq!(kinds(&mut monitor), []);
-        assert_eq!(monitor.present().count(), 1);
+        let clock = FakeClock::new();
+        let source = Script::new(&clock, vec![read("a", "1:2")]);
+        let (seen, _) = run(&clock, source, 25);
+        assert_eq!(seen, []);
     }
 
     #[test]
-    fn an_unplug_of_a_device_never_seen_is_ignored() {
-        let script = Script::new(vec![], vec![Change::Unplugged(device("a", "1:2"))]);
-        let (mut monitor, _) = Monitor::start(script, FAR).unwrap();
-        assert_eq!(kinds(&mut monitor), []);
-    }
-
-    #[test]
-    fn another_device_in_the_same_slot_is_an_unplug_and_a_plug() {
-        let script = Script::new(
-            vec![device("a", "1:2")],
-            vec![Change::Plugged(device("a", "3:4"))],
-        );
-        let (mut monitor, _) = Monitor::start(script, FAR).unwrap();
+    fn gone_needs_a_second_look_a_stated_time_after_the_first() {
+        let clock = FakeClock::new();
+        let mut source = Script::new(&clock, vec![read("a", "1:2")]).then(Ok(vec![]));
+        source.notices.push_back((at(1000), removed()));
+        let (seen, source) = run(&clock, source, 5);
         assert_eq!(
-            kinds(&mut monitor),
-            [
-                (Kind::Unplugged, "a".to_string(), Via::Notice),
-                (Kind::Plugged, "a".to_string(), Via::Notice)
-            ]
+            seen,
+            [(at(1030) + CONFIRM, Kind::Unplugged, "a".to_string())]
         );
+        assert_eq!(source.looked_at[1..], [at(1030), at(1030) + CONFIRM]);
     }
 
     #[test]
-    fn a_new_look_finds_what_the_system_did_not_say() {
-        let mut script = Script::new(vec![device("a", "1:2"), device("b", "3:4")], vec![]);
-        script
-            .lists
-            .push_back(vec![device("b", "3:4"), device("c", "5:6")]);
-        let (mut monitor, _) = Monitor::start(script, Duration::ZERO).unwrap();
+    fn a_notice_in_between_does_not_shorten_the_time_that_two_looks_must_be_apart() {
+        let clock = FakeClock::new();
+        let mut source = Script::new(&clock, vec![read("a", "1:2")]).then(Ok(vec![]));
+        source.notices.push_back((at(1000), removed()));
+        source.notices.push_back((at(1100), removed()));
+        let (seen, source) = run(&clock, source, 5);
         assert_eq!(
-            kinds(&mut monitor),
-            [
-                (Kind::Unplugged, "a".to_string(), Via::Rescan),
-                (Kind::Plugged, "c".to_string(), Via::Rescan)
-            ]
+            seen,
+            [(at(1130) + CONFIRM, Kind::Unplugged, "a".to_string())]
+        );
+        assert!(
+            source.looked_at.contains(&at(1130)),
+            "{:?}",
+            source.looked_at
         );
     }
 
     #[test]
-    fn a_new_look_does_not_repeat_what_the_system_said() {
-        let mouse = device("a", "1:2");
-        let mut script = Script::new(vec![], vec![Change::Plugged(mouse.clone())]);
-        script.lists.push_back(vec![mouse]);
-        let (mut monitor, _) = Monitor::start(script, FAR).unwrap();
-        assert_eq!(kinds(&mut monitor).len(), 1);
-        monitor.next_rescan = Instant::now();
-        assert_eq!(kinds(&mut monitor), []);
+    fn one_look_that_misses_a_device_is_no_unplug() {
+        let clock = FakeClock::new();
+        let source = Script::new(&clock, vec![read("a", "1:2")])
+            .then(Ok(vec![]))
+            .then(Ok(vec![read("a", "1:2")]));
+        let (seen, source) = run(&clock, source, 60);
+        assert_eq!(seen, []);
+        assert!(source.looked_at.len() > 3);
     }
 
     #[test]
-    fn a_look_that_fails_is_an_error() {
+    fn a_device_that_cannot_be_read_is_never_gone() {
+        let clock = FakeClock::new();
+        let source = Script::new(&clock, vec![read("a", "1:2")]).then(Ok(vec![unread("a")]));
+        let (seen, _) = run(&clock, source, 60);
+        assert_eq!(seen, []);
+    }
+
+    #[test]
+    fn a_device_that_cannot_be_read_is_named_when_it_is_new_and_when_it_can_be_read() {
+        let clock = FakeClock::new();
+        let source = Script::new(&clock, vec![])
+            .then(Ok(vec![unread("a")]))
+            .then(Ok(vec![unread("a")]))
+            .then(Ok(vec![unread("a")]))
+            .then(Ok(vec![unread("a")]))
+            .then(Ok(vec![unread("a")]))
+            .then(Ok(vec![unread("a")]))
+            .then(Ok(vec![unread("a")]))
+            .then(Ok(vec![read("a", "1:2")]));
+        let (seen, _) = run(&clock, source, 35);
+        let kinds: Vec<Kind> = seen.iter().map(|event| event.1).collect();
+        assert_eq!(kinds, [Kind::Unreadable, Kind::Read]);
+        assert!(seen[0].0 >= TEN + SETTLE, "{:?}", seen[0].0);
+    }
+
+    #[test]
+    fn a_device_that_is_read_within_the_settling_time_is_a_plain_plug() {
+        let clock = FakeClock::new();
+        let source = Script::new(&clock, vec![])
+            .then(Ok(vec![unread("a")]))
+            .then(Ok(vec![read("a", "1:2")]));
+        let (seen, _) = run(&clock, source, 15);
+        let kinds: Vec<Kind> = seen.iter().map(|event| event.1).collect();
+        assert_eq!(kinds, [Kind::Plugged]);
+    }
+
+    #[test]
+    fn a_device_that_is_unreadable_and_gone_before_it_settles_is_named_as_gone_before_read() {
+        let clock = FakeClock::new();
+        let source = Script::new(&clock, vec![])
+            .then(Ok(vec![unread("a")]))
+            .then(Ok(vec![]));
+        let (seen, _) = run(&clock, source, 15);
+        let kinds: Vec<Kind> = seen.iter().map(|event| event.1).collect();
+        assert_eq!(kinds, [Kind::PluggedGone]);
+    }
+
+    #[test]
+    fn an_unreadable_device_that_goes_is_named_as_gone_after_two_looks() {
+        let clock = FakeClock::new();
+        let source = Script::new(&clock, vec![unread("a")]).then(Ok(vec![]));
+        let (seen, _) = run(&clock, source, 25);
+        let kinds: Vec<Kind> = seen.iter().map(|event| event.1).collect();
+        assert_eq!(kinds, [Kind::UnreadableGone]);
+    }
+
+    #[test]
+    fn a_failed_look_is_named_once_tried_again_and_never_counts_as_gone() {
+        let clock = FakeClock::new();
+        let source = Script::new(&clock, vec![read("a", "1:2")])
+            .then(Err("sysfs is away".into()))
+            .then(Err("sysfs is away".into()))
+            .then(Err("sysfs is away".into()))
+            .then(Ok(vec![read("a", "1:2")]));
+        let (seen, source) = run(&clock, source, 60);
+        let kinds: Vec<Kind> = seen.iter().map(|event| event.1).collect();
+        assert_eq!(kinds, [Kind::Blind, Kind::Sighted]);
+        assert_eq!(
+            seen[0].2,
+            "cannot read the list of USB devices: sysfs is away"
+        );
+        assert_eq!(source.looked_at[1..4], [at(10_000), at(11_000), at(12_000)]);
+    }
+
+    #[test]
+    fn a_device_that_is_missing_when_the_list_comes_back_needs_two_looks_after_it() {
+        let clock = FakeClock::new();
+        let source = Script::new(&clock, vec![read("a", "1:2")])
+            .then(Err("away".into()))
+            .then(Ok(vec![]));
+        let (seen, _) = run(&clock, source, 40);
+        let kinds: Vec<(Kind, Duration)> = seen.iter().map(|event| (event.1, event.0)).collect();
+        assert_eq!(kinds[0].0, Kind::Blind);
+        assert_eq!(kinds[1].0, Kind::Sighted);
+        assert_eq!(kinds[2].0, Kind::Unplugged);
+        assert!(kinds[2].1 >= kinds[1].1 + CONFIRM);
+    }
+
+    #[test]
+    fn another_identity_in_the_same_slot_counts_after_it_is_read_twice() {
+        let clock = FakeClock::new();
+        let source = Script::new(&clock, vec![read("a", "1:2#k")])
+            .then(Ok(vec![read("a", "1:2")]))
+            .then(Ok(vec![read("a", "1:2#k")]));
+        let (seen, _) = run(&clock, source, 60);
+        assert_eq!(seen, []);
+        let clock = FakeClock::new();
+        let source = Script::new(&clock, vec![read("a", "1:2#k")]).then(Ok(vec![read("a", "3:4")]));
+        let (seen, _) = run(&clock, source, 60);
+        let kinds: Vec<Kind> = seen.iter().map(|event| event.1).collect();
+        assert_eq!(kinds, [Kind::Unplugged, Kind::Plugged]);
+        assert_eq!(seen[0].0, TEN + CONFIRM);
+    }
+
+    #[test]
+    fn a_device_that_came_and_went_before_it_was_read_is_named() {
+        let clock = FakeClock::new();
+        let mut source = Script::new(&clock, vec![]);
+        source.notices.push_back((at(1000), added("b")));
+        let (seen, _) = run(&clock, source, 5);
+        assert_eq!(
+            seen,
+            [(at(1030) + CONFIRM, Kind::PluggedGone, "b".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_noticed_device_that_is_there_is_no_ghost() {
+        let clock = FakeClock::new();
+        let mut source = Script::new(&clock, vec![]).then(Ok(vec![read("b", "1:2")]));
+        source.notices.push_back((at(1000), added("b")));
+        let (seen, _) = run(&clock, source, 5);
+        let kinds: Vec<Kind> = seen.iter().map(|event| event.1).collect();
+        assert_eq!(kinds, [Kind::Plugged]);
+    }
+
+    #[test]
+    fn the_looks_come_at_the_interval_every_time() {
+        let clock = FakeClock::new();
+        let source = Script::new(&clock, vec![read("a", "1:2")]);
+        let (_, source) = run(&clock, source, 45);
+        assert_eq!(source.looked_at[1..], [TEN, TEN * 2, TEN * 3, TEN * 4]);
+    }
+
+    #[test]
+    fn a_jump_of_the_wall_clock_is_a_sleep_and_gives_a_look_at_once() {
+        let clock = FakeClock::new();
+        let source = Script::new(&clock, vec![read("a", "1:2")])
+            .then(Ok(vec![read("a", "1:2"), read("b", "3:4")]));
+        let (mut monitor, _) =
+            Monitor::start(source, clock.clone(), Duration::from_secs(3600)).unwrap();
+        assert!(monitor.next(Duration::from_secs(1)).unwrap().is_none());
+        assert_eq!(monitor.last_wake(), None);
+        clock.asleep.set(Duration::from_secs(600));
+        let event = monitor.next(Duration::from_secs(1)).unwrap().unwrap();
+        assert_eq!(event.kind, Kind::Plugged);
+        assert_eq!(event.via, Via::Notice);
+        assert!(monitor.last_wake().is_some());
+    }
+
+    #[test]
+    fn a_change_that_no_notice_announced_is_said_so() {
+        let clock = FakeClock::new();
+        let source = Script::new(&clock, vec![]).then(Ok(vec![read("a", "1:2")]));
+        let (mut monitor, _) = Monitor::start(source, clock.clone(), TEN).unwrap();
+        let event = monitor.next(Duration::from_secs(30)).unwrap().unwrap();
+        assert_eq!(event.via, Via::Rescan);
+    }
+
+    #[test]
+    fn notices_that_stop_are_named_once() {
+        let clock = FakeClock::new();
+        let mut source = Script::new(&clock, vec![]);
+        source.alive = false;
+        let (seen, _) = run(&clock, source, 25);
+        let kinds: Vec<Kind> = seen.iter().map(|event| event.1).collect();
+        assert_eq!(kinds, [Kind::Deaf]);
+    }
+
+    #[test]
+    fn a_first_look_that_fails_is_an_error() {
         struct Blind;
         impl Source for Blind {
-            fn snapshot(&mut self) -> Result<Vec<Device>, Error> {
+            fn look(&mut self) -> Result<Vec<Reading>, Error> {
                 Err(Error::List("blind".into()))
             }
-            fn next(&mut self, _: Duration) -> Result<Option<Change>, Error> {
+            fn wait(&mut self, _: Duration) -> Result<Option<Notice>, Error> {
                 Ok(None)
             }
         }
-        assert!(Monitor::start(Blind, FAR).is_err());
+        assert!(Monitor::start(Blind, SystemClock::new(), TEN).is_err());
     }
 
     #[test]
-    fn the_end_of_the_changes_is_an_error() {
-        let (mut monitor, _) = Monitor::start(Script::new(vec![], vec![]), FAR).unwrap();
-        assert!(matches!(
-            monitor.next(Duration::from_millis(1)),
-            Err(Error::Ended(_))
-        ));
+    fn tells_the_present_devices_and_when_it_last_looked() {
+        let clock = FakeClock::new();
+        let source = Script::new(&clock, vec![read("a", "1:2"), unread("b")]);
+        let (mut monitor, readings) = Monitor::start(source, clock.clone(), TEN).unwrap();
+        assert_eq!(readings.len(), 2);
+        assert_eq!(monitor.present_devices().len(), 1);
+        assert!(monitor.next(Duration::from_secs(11)).unwrap().is_none());
+        assert_eq!(monitor.last_seen().1, None);
+        assert_eq!(monitor.elapsed(), Duration::from_secs(11));
+    }
+
+    #[test]
+    fn the_system_clock_runs() {
+        let clock = SystemClock::default();
+        assert!(clock.wall() > SystemTime::UNIX_EPOCH);
+        assert!(clock.elapsed() < Duration::from_secs(60));
     }
 }

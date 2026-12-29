@@ -1,3 +1,4 @@
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -5,7 +6,10 @@ use tempfile::TempDir;
 
 pub(crate) const BINARY: &str = env!("CARGO_BIN_EXE_tripplug");
 
-/// A directory for the list of known devices, and the program run with it.
+/// A home for one test: the settings, the list of known devices and the state are in it.
+///
+/// The program in this version has no code that locks or switches off, and
+/// `tests/cli/source.rs` fails when such code appears without these tests being changed.
 pub(crate) struct Home(TempDir);
 
 pub(crate) struct Run {
@@ -13,6 +17,9 @@ pub(crate) struct Run {
     pub(crate) stdout: String,
     pub(crate) stderr: String,
 }
+
+/// A known device as the file keeps it.
+pub(crate) const ENTRY: &str = r#"{"vendor":4660,"product":22136,"serial":"HOME-1","name":null,"classes":[3],"hub":false,"copies":1}"#;
 
 impl Home {
     pub(crate) fn new() -> Self {
@@ -24,7 +31,23 @@ impl Home {
     }
 
     pub(crate) fn known(&self) -> PathBuf {
-        self.path("known.json")
+        self.path("cfg/tripplug/known.json")
+    }
+
+    /// Writes a list of known devices that only this test knows.
+    pub(crate) fn write_known(&self, entries: &[&str]) {
+        let path = self.known();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            format!("{{\"version\":1,\"devices\":[{}]}}", entries.join(",")),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
     }
 
     pub(crate) fn run(&self, arguments: &[&str]) -> Run {
@@ -36,8 +59,10 @@ pub(crate) fn run(home: &Path, arguments: &[&str]) -> Run {
     let output = Command::new(BINARY)
         .args(arguments)
         .env("HOME", home)
-        .env("XDG_CONFIG_HOME", home)
-        .env("APPDATA", home)
+        .env("XDG_CONFIG_HOME", home.join("cfg"))
+        .env("XDG_STATE_HOME", home.join("state"))
+        .env("APPDATA", home.join("cfg"))
+        .env("LOCALAPPDATA", home.join("state"))
         .env("COLUMNS", "80")
         .current_dir(home)
         .output()

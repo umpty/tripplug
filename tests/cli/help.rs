@@ -22,6 +22,7 @@ fn help_names_the_exit_codes_and_an_example() {
         "  2 ",
         "Examples:",
         "tripplug learn",
+        "Nothing is ever deleted, wiped or overwritten",
     ] {
         assert!(program.stdout.contains(text), "{text}: {}", program.stdout);
     }
@@ -34,13 +35,24 @@ fn help_names_the_exit_codes_and_an_example() {
 }
 
 #[test]
+fn help_text_does_not_run_over_the_width() {
+    let home = Home::new();
+    for command in ["list", "learn", "watch", "test"] {
+        let run = home.run(&[command, "--help"]);
+        for line in run.stdout.lines() {
+            assert!(line.chars().count() <= 80, "{command}: {line}");
+        }
+    }
+}
+
+#[test]
 fn the_test_command_says_it_does_nothing() {
-    let run = Home::new().run(&["test", "--help"]);
+    let test = Home::new().run(&["test", "--help"]);
     assert!(
-        run.stdout
+        test.stdout
             .contains("Nothing is\nlocked, switched off or changed."),
         "{}",
-        run.stdout
+        test.stdout
     );
 }
 

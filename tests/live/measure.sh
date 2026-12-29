@@ -89,15 +89,19 @@ assert len(reference) >= len(changes), (len(reference), len(changes))
 after_udev = [change["unix_micros"] - when for change, (_, when) in zip(changes, reference[-len(changes):])]
 for change, (action, _) in zip(changes, reference[-len(changes):]):
     assert (change["event"], action) in (("plugged", "add"), ("unplugged", "remove")), (change, action)
-show("tripplug after the udev notice", after_udev)
+show("tripplug after the udev notice, plug", after_udev[0::2])
+show("tripplug after the udev notice, unplug", after_udev[1::2])
 
 limit = 2000.0
 assert worst < limit, f"slowest {worst} ms is over the {limit} ms budget"
 PY
 
-# Phase 2: what a test would do, for the real changes of the same device.
-"$program" learn > /dev/null 2>&1
-"$program" test --unknown lock --cord "$id" off --json --rescan 3600 > "$work/test.json" 2> /dev/null &
+# Phase 2: what a test says for the real changes of the same device. A list with one
+# device that is not it, so that it is a stranger.
+mkdir -p "$work/tripplug"
+printf '{"version":1,"devices":[{"vendor":4660,"product":22136,"serial":"HOME-1","name":null,"classes":[3],"hub":false,"copies":1}]}' > "$work/tripplug/known.json"
+chmod 600 "$work/tripplug/known.json"
+"$program" test --unknown lock --json --rescan 3600 > "$work/test.json" 2> /dev/null &
 watcher=$!
 sleep 1
 "$here/gadget.sh" plug
@@ -106,34 +110,52 @@ waitfor "$work/test.json" 1
 waitfor "$work/test.json" 2
 kill -9 "$watcher"
 watcher=
-python3 -I - "$work/test.json" "$id" << 'PY'
+python3 -I - "$work/test.json" << 'PY'
 import json, sys
 
 lines = [json.loads(line) for line in open(sys.argv[1])]
 assert len(lines) == 2, lines
 plugged, unplugged = lines
 assert plugged["event"] == "plugged" and plugged["known"] is False, plugged
-assert plugged["would"] == {"action": "lock", "reason": "unknown device"}, plugged
-assert unplugged["event"] == "unplugged", unplugged
-assert unplugged["would"] == {"action": "off", "reason": "cord gone"}, unplugged
-print("test: an unknown device would lock, the cord going would switch off")
+assert plugged["would"] == {"action": "lock", "reason": "unknown device", "after_seconds": 0, "instead_of_off_because": None}, plugged
+assert unplugged["event"] == "unplugged" and unplugged["would"] is None, unplugged
+print("test: an unknown device would lock, and it going again calls for nothing")
 PY
 
-# Phase 3: the same device, learned while it is plugged in, is known.
+# Phase 3: a device that is learned while it is plugged in is known, and as a cord its
+# going calls for the action, once two looks agree. It is there at the start of the test
+# and is not acted on.
 "$here/gadget.sh" plug
 for _ in $(seq 1 400); do
   listed=$("$program" list --json)
   case $listed in *TRIPPLUGTEST1*) break ;; esac
   sleep 0.05
 done
-"$program" learn --json > "$work/learned.json" 2> /dev/null
-grep -q "TRIPPLUGTEST1" "$work/learned.json"
-"$program" test --unknown lock --json --for 1 --rescan 3600 > "$work/known.json" 2> /dev/null
-test ! -s "$work/known.json"
+"$program" learn --cord "$id" > "$work/learned.txt" 2> "$work/learned.err"
+grep -q "TRIPPLUGTEST1" "$work/learned.txt"
+"$program" test --unknown lock --cord "$id" lock --json --rescan 3600 > "$work/cord.json" 2> "$work/cord.err" &
+watcher=$!
+sleep 1
 "$here/gadget.sh" unplug
-echo "known: a learned device does not trigger"
+waitfor "$work/cord.json" 1
+"$here/gadget.sh" plug
+waitfor "$work/cord.json" 2
+kill -9 "$watcher"
+watcher=
+python3 -I - "$work/cord.json" << 'PY'
+import json, sys
+
+lines = [json.loads(line) for line in open(sys.argv[1])]
+assert len(lines) == 2, lines
+gone, back = lines
+assert gone["event"] == "unplugged" and gone["would"]["reason"] == "cord gone" and gone["would"]["action"] == "lock", gone
+assert back["event"] == "plugged" and back["known"] is True and back["would"] is None, back
+print("cord: its going would lock, its return is known and calls for nothing")
+PY
+grep -q "not acted on" "$work/cord.err" && { echo "a device that was there at the start was named as unknown"; exit 1; }
 
 # Phase 4: a device that calls itself by names that want to rewrite the screen.
+"$here/gadget.sh" unplug
 "$here/gadget.sh" remove
 TRIPPLUG_SERIAL='HOSTILE\x1b[2J\xe2\x80\xaeX' TRIPPLUG_MANUFACTURER='Evil\x1b]0;title\x07' "$here/gadget.sh" create
 "$here/gadget.sh" plug
@@ -153,12 +175,14 @@ text = open(sys.argv[1], "rb").read()
 assert b"\x1b" not in text and "\u202e".encode() not in text and b"\x07" not in text, text
 assert b"\\u{1b}" in text and b"\\u{202e}" in text, text
 for path, known in ((sys.argv[2], False), (sys.argv[3], True)):
+    raw = open(path, "rb").read()
+    assert b"\x1b" not in raw and "\u202e".encode() not in raw, raw
     devices = [json.loads(line) for line in open(path)]
-    ours = [device for device in devices if device["vendor"] == 0x1209]
+    ours = [device for device in devices if device.get("vendor") == 0x1209]
     assert len(ours) == 1, devices
     assert ours[0]["serial"] == "HOSTILE\x1b[2J\u202eX", ours[0]
     assert ours[0]["manufacturer"] == "Evil\x1b]0;title\x07", ours[0]
     assert ours[0]["known"] is known, ours[0]
-print("hostile names: written out in text, exact in JSON, known after learn")
+print("hostile names: written out in text and in JSON, exact for a program, known after learn")
 PY
 "$here/gadget.sh" unplug

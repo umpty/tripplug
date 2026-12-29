@@ -12,23 +12,23 @@ fn refused(arguments: &[&str], message: &str) {
 }
 
 #[test]
-fn a_test_needs_something_to_test() {
-    refused(&["test"], "nothing to test");
+fn a_guard_needs_something_to_guard() {
+    refused(&["test"], "nothing to guard");
 }
 
 #[test]
 fn an_action_is_lock_or_off() {
-    refused(&["test", "--unknown", "shutdown"], "write lock or off");
+    refused(&["test", "--unknown", "halt"], "write lock or off");
     refused(&["test", "--unknown", "Lock"], "write lock or off");
-    refused(&["test", "--cord", "1:2", "sleep"], "write lock or off");
+    refused(&["test", "--cord", "1:2#s", "sleep"], "write lock or off");
 }
 
 #[test]
 fn a_cord_is_a_device_and_an_action() {
-    refused(&["test", "--cord", "1:2"], "2 values required");
+    refused(&["test", "--cord", "1:2#s"], "2 values required");
     refused(&["test", "--cord", "mouse", "off"], "is not a device");
     refused(&["test", "--cord", "1:2#", "off"], "is not a device");
-    refused(&["test", "--cord", "10000:2", "off"], "is not a device");
+    refused(&["test", "--cord", "10000:2#s", "off"], "is not a device");
 }
 
 #[test]
@@ -57,8 +57,10 @@ fn options_and_commands_are_not_matched_by_prefix() {
 }
 
 #[test]
-fn a_command_that_does_not_exist_is_refused() {
-    for name in ["on", "status", "off", "lock"] {
+fn there_is_no_command_that_deletes_wipes_or_restarts() {
+    for name in [
+        "wipe", "delete", "erase", "shred", "restart", "off", "lock", "sleep",
+    ] {
         refused(&[name], "unrecognized subcommand");
     }
 }

@@ -453,6 +453,7 @@ dependencies = [
  "clap_mangen",
  "futures-lite",
  "nusb",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

@@ -1,10 +1,11 @@
-//! What would happen for a change. Nothing here does anything.
+//! What a change calls for. Nothing here does anything.
 
 use std::fmt::{self, Display};
+use std::time::Duration;
 
-use crate::device::Identity;
+use crate::device::{Identity, Role};
 use crate::known::Known;
-use crate::monitor::{Event, Kind};
+use crate::monitor::{Event, Kind, Subject};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Action {
@@ -21,7 +22,7 @@ impl Display for Action {
     }
 }
 
-/// A device worn as a cord: when it goes, the action happens.
+/// A device worn as a cord: when it goes, the action happens. It has a serial number.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cord {
     pub device: Identity,
@@ -29,7 +30,7 @@ pub struct Cord {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Policy {
+pub struct Rules {
     /// What happens when a device that is not known appears.
     pub unknown: Option<Action>,
     pub cords: Vec<Cord>,
@@ -38,6 +39,8 @@ pub struct Policy {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
     UnknownDevice,
+    /// A device that the system has and that this program cannot read.
+    CannotRead,
     CordGone,
 }
 
@@ -45,6 +48,7 @@ impl Display for Reason {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
             Self::UnknownDevice => "unknown device",
+            Self::CannotRead => "a device that cannot be read",
             Self::CordGone => "cord gone",
         })
     }
@@ -56,51 +60,118 @@ pub struct Verdict {
     pub reason: Reason,
 }
 
-impl Policy {
-    /// The action for a change, or none. When several cords go at once, off wins.
+impl Rules {
+    /// The action for a change, or none. Devices that are there when the watching begins
+    /// never give one. Neither do controllers and hubs. When several cords go at once,
+    /// off wins.
     pub fn decide(&self, known: &Known, event: &Event) -> Option<Verdict> {
-        let identity = &event.device.identity;
-        match event.kind {
-            Kind::Present | Kind::Plugged => self
+        match (event.kind, &event.subject) {
+            (Kind::Plugged, Subject::Device(device)) if device.role == Role::Device => self
                 .unknown
-                .filter(|_| !known.contains(identity))
+                .filter(|_| !known.knows(device))
                 .map(|action| Verdict {
                     action,
                     reason: Reason::UnknownDevice,
                 }),
-            Kind::Unplugged => self
+            (Kind::Unreadable | Kind::PluggedGone, _) => self.unknown.map(|action| Verdict {
+                action,
+                reason: Reason::CannotRead,
+            }),
+            (Kind::Unplugged, Subject::Device(device)) if device.role == Role::Device => self
                 .cords
                 .iter()
-                .filter(|cord| cord.device.covers(identity))
+                .filter(|cord| cord.device == device.identity)
                 .map(|cord| cord.action)
                 .max()
                 .map(|action| Verdict {
                     action,
                     reason: Reason::CordGone,
                 }),
+            _ => None,
         }
     }
 
     pub fn is_empty(&self) -> bool {
         self.unknown.is_none() && self.cords.is_empty()
     }
+
+    /// Whether any rule switches the computer off.
+    pub fn wants_off(&self) -> bool {
+        self.unknown == Some(Action::Off)
+            || self.cords.iter().any(|cord| cord.action == Action::Off)
+    }
 }
 
-/// What a change is judged to do, when it is judged at all.
+/// What the settings and the moment allow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Judgement {
-    /// Nothing is judged, as in `watch`.
-    Unjudged,
-    /// Judged, and nothing would happen.
-    Nothing,
-    Would(Verdict),
+pub struct Safety {
+    /// The user wrote it in the settings and confirmed it once.
+    pub off_allowed: bool,
+    /// Switching off waits this long after the start and after waking up.
+    pub holdoff: Duration,
+    /// Switching off waits this long, and a cord that is back stops it.
+    pub grace: Duration,
 }
 
-impl Judgement {
-    pub fn would(self) -> Option<Verdict> {
-        match self {
-            Self::Would(verdict) => Some(verdict),
-            _ => None,
+/// What is done about a verdict, and why it is not what the rule says, if it is not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Plan {
+    Nothing {
+        why: String,
+    },
+    Do {
+        action: Action,
+        after: Duration,
+        changed: Option<String>,
+    },
+}
+
+impl Safety {
+    pub fn plan(
+        &self,
+        verdict: Verdict,
+        since_start: Duration,
+        since_wake: Option<Duration>,
+        paused: bool,
+    ) -> Plan {
+        if paused {
+            return Plan::Nothing {
+                why: "paused".into(),
+            };
+        }
+        if verdict.action == Action::Lock {
+            return Plan::Do {
+                action: Action::Lock,
+                after: Duration::ZERO,
+                changed: None,
+            };
+        }
+        let lock = |why: String| Plan::Do {
+            action: Action::Lock,
+            after: Duration::ZERO,
+            changed: Some(why),
+        };
+        if !self.off_allowed {
+            return lock("switching off is not allowed in the settings".into());
+        }
+        if since_start < self.holdoff {
+            return lock(format!(
+                "switching off waits until {} s after the start, and it is {} s",
+                self.holdoff.as_secs(),
+                since_start.as_secs()
+            ));
+        }
+        if let Some(since) = since_wake.filter(|since| *since < self.holdoff) {
+            return lock(format!(
+                "switching off waits until {} s after waking up, and it is {} s",
+                self.holdoff.as_secs(),
+                since.as_secs()
+            ));
+        }
+        Plan::Do {
+            action: Action::Off,
+            after: self.grace,
+            changed: None,
         }
     }
 }
@@ -110,13 +181,13 @@ mod tests {
     use std::time::SystemTime;
 
     use super::*;
-    use crate::monitor::Via;
-    use crate::monitor::fake::device;
+    use crate::device::tests::{device, identity};
+    use crate::monitor::{Unreadable, Via};
 
-    fn event(kind: Kind, identity: &str) -> Event {
+    fn event(kind: Kind, spec: &str) -> Event {
         Event {
             kind,
-            device: device("slot", identity),
+            subject: Subject::Device(device("slot", spec)),
             via: Via::Notice,
             at: SystemTime::now(),
         }
@@ -126,44 +197,43 @@ mod tests {
         Known::from_devices(&[device("a", "1:2#mine")])
     }
 
-    fn cord(identity: &str, action: Action) -> Cord {
+    fn cord(spec: &str, action: Action) -> Cord {
         Cord {
-            device: identity.parse().unwrap(),
+            device: identity(spec),
             action,
         }
     }
 
-    #[test]
-    fn an_unknown_device_that_is_plugged_in_triggers_the_action() {
-        let policy = Policy {
-            unknown: Some(Action::Off),
-            cords: vec![],
-        };
-        for kind in [Kind::Plugged, Kind::Present] {
-            let verdict = policy.decide(&known(), &event(kind, "9:9#x")).unwrap();
-            assert_eq!(verdict.action, Action::Off);
-            assert_eq!(verdict.reason, Reason::UnknownDevice);
-        }
+    fn rules(unknown: Option<Action>, cords: Vec<Cord>) -> Rules {
+        Rules { unknown, cords }
     }
 
     #[test]
-    fn a_known_device_does_not_trigger() {
-        let policy = Policy {
-            unknown: Some(Action::Lock),
-            cords: vec![],
-        };
+    fn an_unknown_device_that_is_plugged_in_calls_for_the_action() {
+        let verdict = rules(Some(Action::Off), vec![])
+            .decide(&known(), &event(Kind::Plugged, "9:9#x"))
+            .unwrap();
         assert_eq!(
-            policy.decide(&known(), &event(Kind::Plugged, "1:2#mine")),
-            None
+            (verdict.action, verdict.reason),
+            (Action::Off, Reason::UnknownDevice)
         );
     }
 
     #[test]
-    fn the_same_model_with_another_serial_number_is_unknown() {
-        let policy = Policy {
-            unknown: Some(Action::Lock),
-            cords: vec![],
-        };
+    fn what_is_there_at_the_start_never_calls_for_anything() {
+        let all = rules(Some(Action::Off), vec![cord("5:6#s", Action::Off)]);
+        for spec in ["9:9#x", "5:6#s"] {
+            assert_eq!(all.decide(&known(), &event(Kind::Present, spec)), None);
+        }
+    }
+
+    #[test]
+    fn a_known_device_does_not_and_the_same_model_with_another_serial_does() {
+        let policy = rules(Some(Action::Lock), vec![]);
+        assert_eq!(
+            policy.decide(&known(), &event(Kind::Plugged, "1:2#mine")),
+            None
+        );
         assert!(
             policy
                 .decide(&known(), &event(Kind::Plugged, "1:2#other"))
@@ -177,108 +247,233 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_device_that_goes_does_nothing() {
-        let policy = Policy {
-            unknown: Some(Action::Lock),
-            cords: vec![],
-        };
-        assert_eq!(
-            policy.decide(&known(), &event(Kind::Unplugged, "9:9")),
-            None
-        );
-    }
-
-    #[test]
-    fn without_an_unknown_rule_nothing_is_judged_unknown() {
-        let policy = Policy {
-            unknown: None,
-            cords: vec![cord("1:2", Action::Lock)],
-        };
-        assert_eq!(policy.decide(&known(), &event(Kind::Plugged, "9:9")), None);
-    }
-
-    #[test]
-    fn a_cord_that_goes_triggers_and_one_that_comes_does_not() {
-        let policy = Policy {
-            unknown: None,
-            cords: vec![cord("5:6#band", Action::Off)],
-        };
-        let gone = policy
-            .decide(&known(), &event(Kind::Unplugged, "5:6#band"))
-            .unwrap();
-        assert_eq!((gone.action, gone.reason), (Action::Off, Reason::CordGone));
-        assert_eq!(
-            policy.decide(&known(), &event(Kind::Plugged, "5:6#band")),
-            None
-        );
-        assert_eq!(
-            policy.decide(&known(), &event(Kind::Present, "5:6#band")),
-            None
-        );
-        assert_eq!(
-            policy.decide(&known(), &event(Kind::Unplugged, "5:6#other")),
-            None
-        );
-        assert_eq!(
-            policy.decide(&known(), &event(Kind::Unplugged, "5:7#band")),
-            None
-        );
-    }
-
-    #[test]
-    fn a_cord_without_a_serial_number_is_any_device_of_that_model() {
-        let policy = Policy {
-            unknown: None,
-            cords: vec![cord("5:6", Action::Lock)],
-        };
-        assert!(
-            policy
-                .decide(&known(), &event(Kind::Unplugged, "5:6#any"))
-                .is_some()
-        );
-        assert!(
-            policy
-                .decide(&known(), &event(Kind::Unplugged, "5:6"))
-                .is_some()
-        );
-    }
-
-    #[test]
-    fn when_several_cords_go_off_wins() {
-        let policy = Policy {
-            unknown: None,
-            cords: vec![cord("5:6", Action::Off), cord("5:6#a", Action::Lock)],
-        };
-        let verdict = policy
-            .decide(&known(), &event(Kind::Unplugged, "5:6#a"))
-            .unwrap();
-        assert_eq!(verdict.action, Action::Off);
-        let reversed = Policy {
-            unknown: None,
-            cords: vec![cord("5:6#a", Action::Lock), cord("5:6", Action::Off)],
-        };
-        let verdict = reversed
-            .decide(&known(), &event(Kind::Unplugged, "5:6#a"))
-            .unwrap();
-        assert_eq!(verdict.action, Action::Off);
-    }
-
-    #[test]
-    fn an_empty_policy_never_acts() {
-        let policy = Policy::default();
-        assert!(policy.is_empty());
-        for kind in [Kind::Present, Kind::Plugged, Kind::Unplugged] {
-            assert_eq!(policy.decide(&known(), &event(kind, "9:9")), None);
+    fn controllers_and_hubs_never_call_for_anything() {
+        let policy = rules(Some(Action::Off), vec![cord("5:6#s", Action::Off)]);
+        for role in [Role::Controller, Role::Hub] {
+            for kind in [Kind::Plugged, Kind::Unplugged] {
+                let mut event = event(kind, "5:6#s");
+                if let Subject::Device(device) = &mut event.subject {
+                    device.role = role;
+                }
+                assert_eq!(policy.decide(&known(), &event), None, "{role:?} {kind:?}");
+            }
         }
     }
 
     #[test]
-    fn names_the_action_and_the_reason() {
+    fn a_device_that_cannot_be_read_is_unknown() {
+        let policy = rules(Some(Action::Lock), vec![]);
+        let unreadable = Unreadable {
+            slot: "x".into(),
+            place: "x".into(),
+            vendor: None,
+            product: None,
+            why: "w".into(),
+        };
+        for kind in [Kind::Unreadable, Kind::PluggedGone] {
+            let event = Event {
+                kind,
+                subject: Subject::Unread(unreadable.clone()),
+                via: Via::Notice,
+                at: SystemTime::now(),
+            };
+            assert_eq!(
+                policy.decide(&known(), &event).unwrap().reason,
+                Reason::CannotRead
+            );
+        }
+        let quiet = Event {
+            kind: Kind::UnreadableGone,
+            subject: Subject::Unread(unreadable),
+            via: Via::Notice,
+            at: SystemTime::now(),
+        };
+        assert_eq!(policy.decide(&known(), &quiet), None);
+        assert_eq!(rules(None, vec![]).decide(&known(), &quiet), None);
+    }
+
+    #[test]
+    fn a_cord_that_goes_calls_for_its_action_and_nothing_else_does() {
+        let policy = rules(None, vec![cord("5:6#band", Action::Off)]);
+        let gone = policy
+            .decide(&known(), &event(Kind::Unplugged, "5:6#band"))
+            .unwrap();
+        assert_eq!((gone.action, gone.reason), (Action::Off, Reason::CordGone));
+        for (kind, spec) in [
+            (Kind::Plugged, "5:6#band"),
+            (Kind::Read, "5:6#band"),
+            (Kind::Unplugged, "5:6#other"),
+            (Kind::Unplugged, "5:6"),
+            (Kind::Unplugged, "5:7#band"),
+        ] {
+            assert_eq!(
+                policy.decide(&known(), &event(kind, spec)),
+                None,
+                "{kind:?} {spec}"
+            );
+        }
+    }
+
+    #[test]
+    fn when_several_cords_go_off_wins() {
+        let a = rules(
+            None,
+            vec![cord("5:6#a", Action::Lock), cord("5:6#a", Action::Off)],
+        );
+        let b = rules(
+            None,
+            vec![cord("5:6#a", Action::Off), cord("5:6#a", Action::Lock)],
+        );
+        for policy in [a, b] {
+            let verdict = policy
+                .decide(&known(), &event(Kind::Unplugged, "5:6#a"))
+                .unwrap();
+            assert_eq!(verdict.action, Action::Off);
+        }
+    }
+
+    #[test]
+    fn events_about_the_watching_itself_call_for_nothing() {
+        let policy = rules(Some(Action::Off), vec![]);
+        for kind in [Kind::Blind, Kind::Sighted, Kind::Deaf] {
+            let event = Event {
+                kind,
+                subject: Subject::Text("t".into()),
+                via: Via::Rescan,
+                at: SystemTime::now(),
+            };
+            assert_eq!(policy.decide(&known(), &event), None);
+        }
+    }
+
+    #[test]
+    fn says_whether_a_rule_switches_off_and_whether_there_is_a_rule() {
+        assert!(Rules::default().is_empty());
+        assert!(!rules(Some(Action::Lock), vec![cord("1:2#a", Action::Lock)]).wants_off());
+        assert!(rules(Some(Action::Off), vec![]).wants_off());
+        assert!(rules(None, vec![cord("1:2#a", Action::Off)]).wants_off());
+        assert!(!rules(Some(Action::Lock), vec![]).is_empty());
+    }
+
+    const SAFETY: Safety = Safety {
+        off_allowed: true,
+        holdoff: Duration::from_secs(300),
+        grace: Duration::from_secs(10),
+    };
+
+    fn verdict(action: Action) -> Verdict {
+        Verdict {
+            action,
+            reason: Reason::CordGone,
+        }
+    }
+
+    const LONG: Duration = Duration::from_secs(10_000);
+
+    #[test]
+    fn locking_is_done_at_once_and_always() {
+        let safety = Safety {
+            off_allowed: false,
+            ..SAFETY
+        };
+        let plan = safety.plan(
+            verdict(Action::Lock),
+            Duration::ZERO,
+            Some(Duration::ZERO),
+            false,
+        );
+        assert_eq!(
+            plan,
+            Plan::Do {
+                action: Action::Lock,
+                after: Duration::ZERO,
+                changed: None
+            }
+        );
+    }
+
+    #[test]
+    fn switching_off_waits_for_the_grace_time_when_it_is_allowed_and_late_enough() {
+        let plan = SAFETY.plan(verdict(Action::Off), LONG, None, false);
+        assert_eq!(
+            plan,
+            Plan::Do {
+                action: Action::Off,
+                after: SAFETY.grace,
+                changed: None
+            }
+        );
+        let after_wake = SAFETY.plan(
+            verdict(Action::Off),
+            LONG,
+            Some(Duration::from_secs(300)),
+            false,
+        );
+        assert!(matches!(
+            after_wake,
+            Plan::Do {
+                action: Action::Off,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn switching_off_becomes_locking_when_it_is_not_allowed_or_too_early() {
+        let not_allowed = Safety {
+            off_allowed: false,
+            ..SAFETY
+        };
+        let cases = [
+            (
+                not_allowed.plan(verdict(Action::Off), LONG, None, false),
+                "not allowed",
+            ),
+            (
+                SAFETY.plan(verdict(Action::Off), Duration::from_secs(299), None, false),
+                "after the start",
+            ),
+            (
+                SAFETY.plan(
+                    verdict(Action::Off),
+                    LONG,
+                    Some(Duration::from_secs(299)),
+                    false,
+                ),
+                "after waking up",
+            ),
+        ];
+        for (plan, word) in cases {
+            match plan {
+                Plan::Do {
+                    action: Action::Lock,
+                    after,
+                    changed: Some(why),
+                } => {
+                    assert_eq!(after, Duration::ZERO);
+                    assert!(why.contains(word), "{why}");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_pause_means_nothing_is_done() {
+        for action in [Action::Lock, Action::Off] {
+            assert!(matches!(
+                SAFETY.plan(verdict(action), LONG, None, true),
+                Plan::Nothing { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn names_the_actions_and_reasons() {
         assert_eq!(Action::Lock.to_string(), "lock");
         assert_eq!(Action::Off.to_string(), "off");
         assert_eq!(Reason::UnknownDevice.to_string(), "unknown device");
         assert_eq!(Reason::CordGone.to_string(), "cord gone");
-        assert!(Judgement::Nothing.would().is_none());
-        assert!(Judgement::Unjudged.would().is_none());
+        assert!(Reason::CannotRead.to_string().contains("cannot be read"));
     }
 }

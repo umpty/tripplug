@@ -39,11 +39,19 @@ Rust: one binary for three systems, no runtime, and the notices of the system ar
 
 ## Scope
 
-- `tripplug list` shows the devices that are plugged in.
-- `tripplug learn` takes them as the known ones.
+- `tripplug list` shows the devices that are plugged in, and those that the system has and that cannot be read.
+- `tripplug learn` takes them as the known ones, with their functions, and names what the old list had and the new one does not.
 - `tripplug watch` shows each change, with the time it was seen.
-- `tripplug test` shows what a policy (`--unknown lock`, `--cord DEVICE off`) would do for each change, and does nothing.
-- A new look at the list every few seconds, so that a change whose notice was lost is still shown, and says so.
+- `tripplug test` shows what a guard would do for each change (`--unknown lock`, `--cord DEVICE lock`), with the same checks at the start, and does nothing.
+- The guard itself (`on`, `status`, the settings, the pause and the log) is the next version, and is built on this base.
+
+## Rules of the base
+
+- A device is present, gone or unknown. Gone needs two looks 250 ms apart that both miss it. A failed look is named, tried again every second, and never counts as gone. A device that cannot be read is unknown, named as such after 1.5 s.
+- Controllers and built-in hubs never trigger. A device that is there at the start never triggers; it is named.
+- A cord has a serial number that no other device shares, is on the list of known devices, and is plugged in. Otherwise `test` refuses to start, and `learn --cord` writes nothing.
+- What a change calls for is decided before any line about it is written. A reader of the output that does not read, or that goes away, does not hold anything up.
+- `learn` keeps the functions of a device, so a stick that comes back as a keyboard is not the known one.
 
 ## Non goals
 
@@ -61,7 +69,7 @@ The umpty installer and Homebrew, as for the other tools. The list of known devi
 | Budget | Target | Measured by |
 |---|---|---|
 | Start, 99th percentile of 200 runs of `--version` | under 50 ms | `benches/budgets.rs` |
-| Plug to the line `watch` writes, Linux, 50 devices of the kernel | slowest under 2 s | `tests/live/measure.sh` on a worker of GitHub |
+| Plug to the line `watch` writes, Linux, 50 devices of the kernel | slowest under 2 s. The unplug includes the 250 ms that two looks must be apart | `tests/live/measure.sh` on a worker of GitHub |
 
 ## Entry points
 
@@ -69,8 +77,8 @@ The umpty installer and Homebrew, as for the other tools. The list of known devi
 |---|---|
 | Arguments | Parsed into types before anything else. A device is vendor and product in hexadecimal and at most 255 characters of serial number without control characters. Times are whole seconds within limits |
 | What a device calls itself | Vendor, product, serial number and names come from the device and can hold anything. Text for people writes control, direction and invisible characters out as `\u{..}`. JSON carries them exactly. All are cut at 255 characters |
-| The notices of the system | Only changes of USB devices are read. A change that is missed is found by the new look every `--rescan` seconds, and shown with that said |
-| The list of known devices | Read at most 1 MiB and 4096 devices, by version. A file that is not that is an error that names it, and nothing runs on it. Written next to the old one and renamed, readable by the owner only |
+| The notices of the system | On Linux the kernel's and udev's messages, from the kernel or udev as sender only. A notice only says that something changed: the list is read again. A change that is missed is found by the new look every `--rescan` seconds, and shown with that said |
+| The list of known devices | Read at most 1 MiB and 4096 devices, by version, with no field that is not known and the same check of a serial number as for an argument. A file that is not that is an error that names it, and nothing runs on it. A file that others can write to is refused by `test`. Written next to the old one and renamed, the old one kept, a link followed, readable by the owner only |
 | Environment | Only the places of settings: `XDG_CONFIG_HOME`, `HOME` and `APPDATA`, and only as absolute paths |
 
 Out of scope: a device that copies the identity of a known one, a hostile process of the same user that edits the list, and a computer that is already taken over.

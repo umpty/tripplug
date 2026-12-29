@@ -3,8 +3,6 @@
 use std::fmt::{self, Display, Write as _};
 use std::str::FromStr;
 
-use serde::{Deserialize, Serialize};
-
 /// The longest text a device or a device argument may carry.
 pub const MAX_TEXT: usize = 255;
 
@@ -12,15 +10,20 @@ pub const MAX_TEXT: usize = 255;
 ///
 /// Two devices with the same identity cannot be told apart, and a device can
 /// be built to carry the identity of another one.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Identity {
     pub vendor: u16,
     pub product: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serial: Option<String>,
 }
 
+/// Why a vendor, product and serial number are not an identity.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct IdentityError(String);
+
 impl Identity {
+    /// A device that states an empty serial number states none. Longer texts are cut.
     pub fn new(vendor: u16, product: u16, serial: Option<&str>) -> Self {
         Self {
             vendor,
@@ -29,12 +32,25 @@ impl Identity {
         }
     }
 
-    /// Whether a device with `other` is the one that this names. A name without a
-    /// serial number covers every serial number of that vendor and product.
-    pub fn covers(&self, other: &Identity) -> bool {
-        self.vendor == other.vendor
-            && self.product == other.product
-            && (self.serial.is_none() || self.serial == other.serial)
+    /// The same checks for what a file says as for what a device says.
+    pub fn checked(
+        vendor: u16,
+        product: u16,
+        serial: Option<String>,
+    ) -> Result<Self, IdentityError> {
+        match serial {
+            Some(serial) if serial.is_empty() => Err(IdentityError(
+                "a serial number is empty: leave it out when the device has none".into(),
+            )),
+            Some(serial) if serial.chars().count() > MAX_TEXT => Err(IdentityError(format!(
+                "a serial number is longer than {MAX_TEXT} characters"
+            ))),
+            serial => Ok(Self {
+                vendor,
+                product,
+                serial,
+            }),
+        }
     }
 
     /// The vendor, product and serial number as `046d:c077#serial`, exact.
@@ -49,22 +65,23 @@ impl Identity {
     pub fn model(&self) -> String {
         format!("{:04x}:{:04x}", self.vendor, self.product)
     }
+
+    /// The same vendor, product and serial number.
+    pub fn is(&self, other: &Identity) -> bool {
+        self == other
+    }
 }
 
-/// Shown with the serial number after a `#`, written out safely.
+/// Shown with the serial number after a `#`, in the form that `FromStr` reads back.
 impl Display for Identity {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{:04x}:{:04x}", self.vendor, self.product)?;
         if let Some(serial) = &self.serial {
-            write!(formatter, "#{}", escape(serial))?;
+            write!(formatter, "#{}", escape_word(serial))?;
         }
         Ok(())
     }
 }
-
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
-#[error("{0}")]
-pub struct IdentityError(String);
 
 impl FromStr for Identity {
     type Err = IdentityError;
@@ -72,7 +89,7 @@ impl FromStr for Identity {
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let wrong = || {
             IdentityError(format!(
-                "{} is not a device: write the vendor and the product in hexadecimal as 046d:c077, and a serial number after a #",
+                "{} is not a device: write the vendor and the product in hexadecimal as 046d:c077, and a serial number after a #, as list shows it",
                 escape(&text.chars().take(40).collect::<String>())
             ))
         };
@@ -91,19 +108,34 @@ impl FromStr for Identity {
             }
         };
         let serial = match serial {
+            None => None,
             Some("") => return Err(wrong()),
-            Some(serial)
-                if serial.chars().count() > MAX_TEXT || serial.chars().any(char::is_control) =>
-            {
-                return Err(wrong());
-            }
-            serial => serial,
+            Some(written) => Some(unescape(written).ok_or_else(wrong)?),
         };
-        Ok(Self::new(number(vendor)?, number(product)?, serial))
+        Self::checked(number(vendor)?, number(product)?, serial).map_err(|_| wrong())
     }
 }
 
-/// One plugged in device.
+/// What a device is for, by the class that it or its first functions state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// The root hub of a controller: the computer's own.
+    Controller,
+    Hub,
+    Device,
+}
+
+impl Role {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Controller => "controller",
+            Self::Hub => "hub",
+            Self::Device => "device",
+        }
+    }
+}
+
+/// One plugged in device, read completely.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Device {
     /// Tells devices that are plugged in at the same time apart. It is reused.
@@ -113,23 +145,44 @@ pub struct Device {
     pub identity: Identity,
     pub manufacturer: Option<String>,
     pub name: Option<String>,
-    /// The USB class of the device, or of its first interface.
-    pub class: u8,
+    /// The USB classes of the device and of all its functions, sorted, each once.
+    pub classes: Vec<u8>,
+    pub role: Role,
 }
 
 impl Device {
-    /// The names the device gives itself, written out safely.
+    /// The names the device gives itself, written out safely and in quotes.
     pub fn label(&self) -> String {
         let parts: Vec<&str> = [&self.manufacturer, &self.name]
             .into_iter()
             .flatten()
             .map(String::as_str)
             .collect();
-        escape(&parts.join(" "))
+        if parts.is_empty() {
+            String::new()
+        } else {
+            quote(&parts.join(" "))
+        }
     }
 
-    pub fn kind(&self) -> &'static str {
-        match self.class {
+    /// Every function of the device, as a person would say it.
+    pub fn kinds(&self) -> String {
+        kinds(&self.classes, self.role)
+    }
+}
+
+/// Class numbers as words, each word once, in the order of the numbers.
+pub fn kinds(classes: &[u8], role: Role) -> String {
+    match role {
+        Role::Controller => return "controller".into(),
+        Role::Hub => return "hub".into(),
+        Role::Device => {}
+    }
+    let mut sorted = classes.to_vec();
+    sorted.sort_unstable();
+    let mut names: Vec<&str> = Vec::new();
+    for class in sorted {
+        let name = match class {
             0x01 => "audio",
             0x03 => "keyboard or mouse",
             0x06 => "camera",
@@ -141,7 +194,15 @@ impl Device {
             0xe0 => "wireless",
             0xff => "vendor",
             _ => "other",
+        };
+        if !names.contains(&name) {
+            names.push(name);
         }
+    }
+    if names.is_empty() {
+        "other".into()
+    } else {
+        names.join(", ")
     }
 }
 
@@ -150,14 +211,15 @@ pub fn clip(text: impl AsRef<str>) -> String {
     text.as_ref().chars().take(MAX_TEXT).collect()
 }
 
-/// Writes control characters, characters that change the direction of text and
-/// other invisible ones as `\u{..}`, so a name cannot hide or rewrite a line.
+/// Writes control characters, characters that turn the direction of text, invisible ones
+/// and every blank that is not a plain space as `\u{..}`, so a name cannot hide, rewrite or
+/// widen a line. A backslash is doubled.
 pub fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for character in text.chars() {
         if character == '\\' {
             out.push_str("\\\\");
-        } else if character.is_control() || is_invisible(character) {
+        } else if needs_writing(character) {
             let _ = write!(out, "\\u{{{:x}}}", u32::from(character));
         } else {
             out.push(character);
@@ -166,20 +228,108 @@ pub fn escape(text: &str) -> String {
     out
 }
 
+/// Like `escape`, and a space is written out too: for a word in a line of columns.
+pub fn escape_word(text: &str) -> String {
+    escape(text).replace(' ', "\\u{20}")
+}
+
+/// Like `escape`, and every run of spaces after the first is written out: a name cannot
+/// widen a line into another column.
+pub fn escape_spaces(text: &str) -> String {
+    let mut out = String::new();
+    let mut spaces = 0;
+    for character in escape(text).chars() {
+        if character == ' ' {
+            spaces += 1;
+            out.push_str(if spaces == 1 { " " } else { "\\u{20}" });
+        } else {
+            spaces = 0;
+            out.push(character);
+        }
+    }
+    out
+}
+
+/// A name in quotes, with every quote and every run of spaces written out.
+pub fn quote(text: &str) -> String {
+    format!("\"{}\"", escape_spaces(text).replace('"', "\\u{22}"))
+}
+
+fn needs_writing(character: char) -> bool {
+    character.is_control()
+        || is_invisible(character)
+        || (character.is_whitespace() && character != ' ')
+}
+
+/// Whether JSON that goes to a terminal has to write this character as `\uXXXX`.
+pub fn is_unsafe_for_terminal(character: char) -> bool {
+    character == '\u{7f}'
+        || (character.is_control() && character != '\n')
+        || is_invisible(character)
+}
+
 fn is_invisible(character: char) -> bool {
     matches!(character,
-        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+        '\u{ad}' | '\u{34f}' | '\u{2800}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
         | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
         | '\u{3164}' | '\u{feff}' | '\u{fe00}'..='\u{fe0f}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}'
         | '\u{e0000}'..='\u{e0fff}')
 }
 
+/// Reads what `escape` writes. `None` for anything else that is not plain text.
+pub fn unescape(written: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut characters = written.chars();
+    while let Some(character) = characters.next() {
+        if character != '\\' {
+            if character.is_control() {
+                return None;
+            }
+            out.push(character);
+            continue;
+        }
+        match characters.next()? {
+            '\\' => out.push('\\'),
+            'u' => {
+                if characters.next()? != '{' {
+                    return None;
+                }
+                let mut digits = String::new();
+                loop {
+                    match characters.next()? {
+                        '}' => break,
+                        digit if digit.is_ascii_hexdigit() && digits.len() < 6 => {
+                            digits.push(digit);
+                        }
+                        _ => return None,
+                    }
+                }
+                out.push(char::from_u32(u32::from_str_radix(&digits, 16).ok()?)?);
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn identity(text: &str) -> Identity {
+    pub(crate) fn identity(text: &str) -> Identity {
         text.parse().unwrap()
+    }
+
+    pub(crate) fn device(slot: &str, spec: &str) -> Device {
+        Device {
+            slot: slot.into(),
+            place: format!("place {slot}"),
+            identity: identity(spec),
+            manufacturer: None,
+            name: None,
+            classes: vec![3],
+            role: Role::Device,
+        }
     }
 
     #[test]
@@ -207,6 +357,12 @@ mod tests {
             "046d:c077 ",
             "+46d:c077",
             "046d:c077:1",
+            "1:2#\\x",
+            "1:2#\\u{zz}",
+            "1:2#\\u{110000}",
+            "1:2#\\u{1",
+            "1:2#\\",
+            "1:2#\\u{1234567}",
         ] {
             assert!(text.parse::<Identity>().is_err(), "{text:?}");
         }
@@ -229,30 +385,51 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_serial_number_is_no_serial_number() {
+    fn an_empty_serial_number_is_no_serial_number_from_a_device_and_wrong_from_a_file() {
         assert_eq!(Identity::new(1, 2, Some("")), Identity::new(1, 2, None));
+        assert!(Identity::checked(1, 2, Some(String::new())).is_err());
+        assert!(Identity::checked(1, 2, Some("a".repeat(MAX_TEXT + 1))).is_err());
+        assert!(Identity::checked(1, 2, Some("a\n".into())).is_ok());
     }
 
     #[test]
-    fn a_name_without_serial_covers_every_serial() {
-        let model = identity("1:2");
-        assert!(model.covers(&identity("1:2")));
-        assert!(model.covers(&identity("1:2#x")));
-        assert!(!model.covers(&identity("1:3#x")));
-        assert!(!identity("1:2#y").covers(&identity("1:2#x")));
-        assert!(!identity("1:2#y").covers(&identity("1:2")));
-        assert!(identity("1:2#x").covers(&identity("1:2#x")));
+    fn what_is_shown_is_what_is_read_back() {
+        for serial in [
+            "plain",
+            "a b",
+            "a  b",
+            "a\\b",
+            "a\tb",
+            "a\u{200b}b",
+            "\u{202e}x",
+            "x\u{2003}y",
+            "q\"r",
+            "\u{7f}",
+            "\u{9b}2J",
+            "#hash",
+            "a\u{1f600}",
+            "\\u{41}",
+        ] {
+            let original = Identity::new(0x1234, 0x5678, Some(serial));
+            let shown = original.to_string();
+            assert!(!shown.contains("  "), "{shown}");
+            assert!(
+                shown.chars().all(|c| !c.is_control() && !is_invisible(c)),
+                "{shown}"
+            );
+            assert_eq!(shown.parse::<Identity>().unwrap(), original, "{shown}");
+        }
     }
 
     #[test]
-    fn shows_the_serial_number_written_out() {
-        assert_eq!(identity("46d:c077#x").to_string(), "046d:c077#x");
+    fn the_exact_text_is_not_the_written_one() {
         let weird = Identity::new(1, 2, Some("a\nb\u{202e}\\"));
         assert_eq!(weird.to_string(), "0001:0002#a\\u{a}b\\u{202e}\\\\");
+        assert_eq!(weird.spec(), "0001:0002#a\nb\u{202e}\\");
     }
 
     #[test]
-    fn escapes_control_and_invisible_characters_only() {
+    fn escapes_control_invisible_and_wide_blank_characters_only() {
         assert_eq!(
             escape("\u{e9}t\u{e9} \u{1f600} \u{65e5}"),
             "\u{e9}t\u{e9} \u{1f600} \u{65e5}"
@@ -267,53 +444,79 @@ mod tests {
             '\u{2066}',
             '\u{feff}',
             '\u{e0041}',
+            '\u{2003}',
+            '\u{2800}',
+            '\u{a0}',
+            '\u{3000}',
         ] {
-            let escaped = escape(&hidden.to_string());
+            let escaped = escape(&format!("a{hidden}b"));
             assert!(
-                escaped.starts_with("\\u{") && escaped.is_ascii(),
-                "{hidden:?}"
+                escaped.contains("\\u{") && escaped.is_ascii(),
+                "{hidden:?} {escaped}"
             );
         }
     }
 
     #[test]
-    fn labels_join_the_names_the_device_gives() {
-        let mut device = Device {
-            slot: String::new(),
-            place: String::new(),
-            identity: identity("1:2"),
-            manufacturer: Some("Acme".into()),
-            name: Some("Mouse\n".into()),
-            class: 3,
-        };
-        assert_eq!(device.label(), "Acme Mouse\\u{a}");
-        device.manufacturer = None;
-        device.name = None;
-        assert_eq!(device.label(), "");
+    fn a_quoted_name_cannot_imitate_a_column_or_end_its_quote() {
+        assert_eq!(quote("Stick  known"), "\"Stick \\u{20}known\"");
+        assert_eq!(quote("a\"b"), "\"a\\u{22}b\"");
+        assert_eq!(
+            quote("x\u{2003}\u{2003}known"),
+            "\"x\\u{2003}\\u{2003}known\""
+        );
+        assert_eq!(quote("a   b"), "\"a \\u{20}\\u{20}b\"");
     }
 
     #[test]
-    fn names_the_kind_of_device() {
-        let kind = |class| {
-            Device {
-                slot: String::new(),
-                place: String::new(),
-                identity: identity("1:2"),
-                manufacturer: None,
-                name: None,
-                class,
-            }
-            .kind()
-        };
-        assert_eq!(kind(9), "hub");
-        assert_eq!(kind(8), "storage");
-        assert_eq!(kind(3), "keyboard or mouse");
-        assert_eq!(kind(0x42), "other");
+    fn labels_join_the_names_the_device_gives_in_quotes() {
+        let mut one = device("a", "1:2");
+        one.manufacturer = Some("Acme".into());
+        one.name = Some("Mouse\n".into());
+        assert_eq!(one.label(), "\"Acme Mouse\\u{a}\"");
+        one.manufacturer = None;
+        one.name = None;
+        assert_eq!(one.label(), "");
+    }
+
+    #[test]
+    fn names_every_kind_of_function_once() {
+        assert_eq!(kinds(&[8, 3], Role::Device), "keyboard or mouse, storage");
+        assert_eq!(
+            kinds(&[0xef, 0x0e, 0x01], Role::Device),
+            "audio, video, other"
+        );
+        assert_eq!(kinds(&[], Role::Device), "other");
+        assert_eq!(kinds(&[9], Role::Hub), "hub");
+        assert_eq!(kinds(&[9], Role::Controller), "controller");
+        assert_eq!(kinds(&[0x42, 0x43], Role::Device), "other");
+        assert_eq!(Role::Device.name(), "device");
+        assert_eq!(Role::Hub.name(), "hub");
+        assert_eq!(Role::Controller.name(), "controller");
     }
 
     #[test]
     fn clips_on_a_character() {
         let long = "\u{e9}".repeat(MAX_TEXT + 10);
         assert_eq!(clip(&long).chars().count(), MAX_TEXT);
+    }
+
+    #[test]
+    fn json_for_a_terminal_writes_these_out() {
+        for character in [
+            '\u{7f}', '\u{9b}', '\u{85}', '\u{202e}', '\u{200b}', '\u{1b}',
+        ] {
+            assert!(is_unsafe_for_terminal(character), "{character:?}");
+        }
+        for character in ['a', '\u{e9}', '\u{1f600}', ' '] {
+            assert!(!is_unsafe_for_terminal(character));
+        }
+    }
+
+    #[test]
+    fn model_and_equality() {
+        assert_eq!(identity("1:2#x").model(), "0001:0002");
+        assert!(identity("1:2#x").is(&identity("1:2#x")));
+        assert!(!identity("1:2#x").is(&identity("1:2")));
     }
 }
