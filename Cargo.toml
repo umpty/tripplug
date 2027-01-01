@@ -1,6 +1,6 @@
 [package]
 name = "tripplug"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.100"
 description = "Locks or switches off your own computer when an unknown USB device appears or a device you wear as a cord disappears"
